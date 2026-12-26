@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+pytest-of-*/
+build/
+.venv/
+.venv*/
+.python313/
+
+# Сборка и локальные артефакты
+build/
+dist/
+*.egg-info/
+installer/_*.log
+installer/VertCut.iss
+*.part
+
+# Пользовательские данные и медиа
+config.json
+gui_settings.json
+ai_settings.json
+*.vcut.bak
+demo/
+caption-sample/
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

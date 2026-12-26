@@ -1,0 +1,535 @@
+"""Интеграционные тесты интерфейса VertCut в offscreen-режиме (Qt, без реальных диалогов)."""
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+from PIL import Image
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtWidgets import QApplication, QDialog
+
+from vertcut import media
+from vertcut.paths import find_tool
+from vertcut.project import Caption, CaptionWord, Project, add_audio, add_video, load_project, set_captions
+from vertcut.theme import apply_theme
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    yield app
+
+
+@pytest.fixture(scope="module")
+def demo_media(tmp_path_factory):
+    d = tmp_path_factory.mktemp("vertcut-ui-media")
+    ff = str(find_tool("ffmpeg"))
+
+    def make_video(name: str, color: str, seconds: float):
+        out = d / name
+        subprocess.run(
+            [ff, "-y", "-hide_banner", "-loglevel", "error",
+             "-f", "lavfi", "-i", f"color=c={color}:s=360x640:r=30:d={seconds}",
+             "-f", "lavfi", "-i", f"sine=frequency=330:sample_rate=44100:duration={seconds}",
+             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-shortest", str(out)],
+            check=True,
+        )
+        return out
+
+    def make_wav(name: str, seconds: float, freq: int = 440):
+        out = d / name
+        subprocess.run(
+            [ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+             "-i", f"sine=frequency={freq}:sample_rate=44100:duration={seconds}",
+             "-c:a", "pcm_s16le", str(out)],
+            check=True,
+        )
+        return out
+
+    blue = make_video("blue.mp4", "0x1E3A8A", 2.0)
+    green = make_video("green.mp4", "0x14532D", 1.5)
+    long = make_video("long.mp4", "0x1E3A8A", 6.0)
+    voice = make_wav("voice.wav", 2.0, 440)
+    music = make_wav("music.wav", 2.0, 220)
+    return {"blue": blue, "green": green, "long": long, "voice": voice, "music": music}
+
+
+@pytest.fixture
+def window(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("VERTCUT_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("VERTCUT_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("VERTCUT_NO_AUTO_UPDATE", "1")
+    from vertcut.ui.main_window import MainWindow
+
+    w = MainWindow()
+    w.resize(1500, 960)
+    w.show()
+    qapp.processEvents()
+    yield w
+    w._allow_close = True
+    w._pending_snapshot = None
+    w.close()
+    qapp.processEvents()
+
+
+def pump(app, ms: int = 80) -> None:
+    from PySide6.QtTest import QTest
+
+    QTest.qWait(ms)
+    app.processEvents()
+
+
+def add_demo(window, media_files, caps: bool = False):
+    window._add_videos([str(media_files["blue"]), str(media_files["green"])])
+    window._add_audio_files([str(media_files["voice"])], "voice")
+    if caps:
+        clip = window.project.audio_clips[0]
+        set_captions(window.project, clip.id, [
+            Caption(0.0, 1.9, "привет мир", [
+                CaptionWord(0.1, 0.8, "привет"),
+                CaptionWord(0.85, 1.6, "мир"),
+            ]),
+        ])
+        window._refresh_all()
+
+
+def test_add_media_updates_ui_and_inspector(window, qapp, demo_media):
+    add_demo(window, demo_media, caps=True)
+    p = window.project
+    assert p.video_duration == pytest.approx(3.5)
+    assert p.audio_duration == pytest.approx(2.0)
+    assert len(p.video_clips) == 2 and len(p.audio_clips) == 1
+    assert window.inspector_stack.currentIndex() == 2  # выбран последний добавленный аудиоклип
+    assert "00:03.5" in window.chip_video.text()
+    assert "00:02.0" in window.chip_audio.text()
+    assert "00:03.5" in window.chip_total.text()
+    assert window.audio_cc_check.isChecked()
+    assert "Распознано фраз: 1" in window.audio_cc_info.text()
+    assert window.dirty is True
+    assert window.btn_delete.isEnabled()
+    assert window.undo_btn.isEnabled()
+    assert window.play_btn.isEnabled()
+    # Выбор видеоклипа переключает страницу свойств.
+    vid = p.video_clips[0]
+    window._on_timeline_selection(vid.id)
+    assert window.inspector_stack.currentIndex() == 1
+    assert window.video_title_label.text() == "blue"
+    assert window.video_out_spin.value() == pytest.approx(2.0)
+    # Название проекта меняется и попадает в заголовок окна.
+    window.project_name_edit.setText("Мой Shorts")
+    window.project_name_edit.editingFinished.emit()
+    assert p.name == "Мой Shorts"
+    assert "Мой Shorts" in window.windowTitle()
+
+
+def test_audio_waveform_loads_in_background(window, qapp, demo_media):
+    add_demo(window, demo_media)
+    path = str(demo_media["voice"].resolve())
+    canvas = window.timeline.canvas
+    for _ in range(50):
+        if canvas.waveform_for(path):
+            break
+        pump(qapp, 100)
+    peaks = canvas.waveform_for(path)
+    assert peaks and len(peaks) == 1000
+    assert max(peaks) > 0.2
+
+
+def test_inspector_trim_split_undo_redo(window, qapp, demo_media):
+    add_demo(window, demo_media)
+    p = window.project
+    vid = p.video_clips[0]
+    window._on_timeline_selection(vid.id)
+    window.video_in_spin.setValue(0.4)
+    window.video_out_spin.setValue(1.4)
+    assert window.video_apply_btn.isEnabled()
+    window._apply_trim("video")
+    assert vid.in_point == pytest.approx(0.4)
+    assert vid.out_point == pytest.approx(1.4)
+    assert p.video_duration == pytest.approx(2.5)
+    assert window.dirty
+    before_undo = len(window.undo_stack)
+    window.video_in_spin.setValue(0.8)
+    window.video_out_spin.setValue(1.4)
+    window._apply_trim("video")
+    assert p.video_duration == pytest.approx(2.1)
+    window._seek_to(0.3)  # внутри первого клипа (0.8..1.4 исходника), глобальное время 0.3
+    assert window.selected_id == vid.id
+    window._split_selected()
+    assert len(p.video_clips) == 3
+    assert window.selected_id == p.video_clips[1].id
+    assert window.undo_btn.isEnabled()
+    window._undo()
+    assert len(window.project.video_clips) == 2
+    assert window.redo_btn.isEnabled()
+    window._redo()
+    assert len(window.project.video_clips) == 3
+    # Undo возвращает и обрезку, и проект в целом.
+    for _ in range(4):
+        if not window.undo_stack:
+            break
+        window._undo()
+    assert len(window.project.video_clips) == 2
+    # Ctrl+Z не должен срабатывать, пока фокус в текстовом поле.
+    text = window.project_name_edit
+    text.setFocus()
+    qapp.processEvents()
+    window._undo()
+    assert len(window.project.video_clips) == 2
+
+
+def test_delete_duplicate_join_reorder_via_ui(window, qapp, demo_media):
+    add_demo(window, demo_media)
+    p = window.project
+    vid = p.video_clips[0]
+    window._on_timeline_selection(vid.id)
+    window._duplicate_selected()
+    assert len(p.video_clips) == 3
+    dup_id = window.selected_id
+    window._reorder_selected(-1)
+    assert p.video_clips[0].id == dup_id
+    window._delete_selected()
+    assert len(p.video_clips) == 2
+    # Разрезать и склеить обратно.
+    window._on_timeline_selection(p.video_clips[0].id)
+    window._seek_to(1.0)
+    window._split_selected()
+    assert len(p.video_clips) == 3
+    right_id = window.selected_id
+    assert window.btn_join.isEnabled()
+    window._join_selected()
+    assert len(p.video_clips) == 2
+    assert window.selected_id != right_id
+    assert window.project.video_clips[0].duration == pytest.approx(2.0)
+
+
+def test_per_clip_and_global_caption_switches(window, qapp, demo_media):
+    add_demo(window, demo_media, caps=True)
+    p = window.project
+    audio = p.audio_clips[0]
+    window._on_timeline_selection(audio.id)
+    window._seek_to(0.4)
+    pump(qapp, 60)
+    geo = window.preview.caption_geometry()
+    assert geo is not None, "На 0.4 с субтитр должен быть виден в превью"
+    assert p.active_caption(0.4)["active_word"] == 0
+    # Выключаем субтитры только у этого фрагмента.
+    window.audio_cc_check.setChecked(False)
+    assert audio.captions_enabled is False
+    assert window.preview.caption_geometry() is None
+    assert "Субтитры выключены" in window.subtitle_info_label.text() or "выключены" in window.subtitle_info_label.text()
+    window._undo()
+    assert window.project.audio_clips[0].captions_enabled is True
+    # Глобальный показ.
+    window.global_cc_check.setChecked(False)
+    assert window.project.subtitles_enabled is False
+    assert window.preview.caption_geometry() is None
+    assert "Показ выключен" in window.subtitle_info_label.text()
+    window.global_cc_check.setChecked(True)
+    window._seek_to(0.4)
+    pump(qapp, 60)
+    assert window.preview.caption_geometry() is not None
+
+
+def _mouse(kind, widget, x, y, button=Qt.MouseButton.LeftButton, buttons=None):
+    if buttons is None:
+        buttons = Qt.MouseButton.LeftButton if kind != QEvent.Type.MouseButtonRelease else Qt.MouseButton.NoButton
+    local = QPointF(x, y)
+    glob = QPointF(widget.mapToGlobal(local.toPoint()))
+    ev = QMouseEvent(kind, local, glob, button, buttons, Qt.KeyboardModifier.NoModifier)
+    return ev
+
+
+def test_drag_caption_in_preview_moves_it_and_undo_restores(window, qapp, demo_media):
+    add_demo(window, demo_media, caps=True)
+    p = window.project
+    window._on_timeline_selection(p.audio_clips[0].id)
+    window._seek_to(0.3)
+    pump(qapp, 120)
+    geo = window.preview.caption_geometry()
+    assert geo is not None
+    start_x, start_y = geo.hit_rect.center().x(), geo.hit_rect.center().y()
+    before_undo = len(window.undo_stack)
+    window.preview.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, window.preview, start_x, start_y))
+    window.preview.mouseMoveEvent(_mouse(
+        QEvent.Type.MouseMove, window.preview, start_x + 25, start_y - 22,
+        button=Qt.MouseButton.NoButton, buttons=Qt.MouseButton.LeftButton,
+    ))
+    window.preview.mouseReleaseEvent(_mouse(
+        QEvent.Type.MouseButtonRelease, window.preview, start_x + 25, start_y - 22,
+        button=Qt.MouseButton.LeftButton, buttons=Qt.MouseButton.NoButton,
+    ))
+    style = p.subtitle_style
+    assert style.position_x > 0.5
+    assert style.position_y < 0.74
+    assert window.dirty
+    assert len(window.undo_stack) == before_undo + 1
+    window._undo()
+    style2 = window.project.subtitle_style
+    assert style2.position_x == pytest.approx(0.5)
+    assert style2.position_y == pytest.approx(0.74)
+
+
+def test_drag_timeline_edge_trims_clip(window, qapp, demo_media):
+    add_demo(window, demo_media)
+    window.timeline.fit_to_width()
+    pump(qapp, 80)
+    p = window.project
+    canvas = window.timeline.canvas
+    vid = p.video_clips[0]
+    item = canvas._find_layout(vid.id)
+    assert item is not None
+    rect = item["rect"]
+    x = rect.right() - 1.0
+    y = rect.center().y()
+    undo_before = len(window.undo_stack)
+    out_before = vid.out_point
+    pps = canvas.px_per_sec
+    canvas.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, canvas, x, y))
+    assert canvas._mode == "trim"
+    canvas.mouseMoveEvent(_mouse(
+        QEvent.Type.MouseMove, canvas, x - 40, y,
+        button=Qt.MouseButton.NoButton, buttons=Qt.MouseButton.LeftButton,
+    ))
+    canvas.mouseReleaseEvent(_mouse(
+        QEvent.Type.MouseButtonRelease, canvas, x - 40, y,
+        button=Qt.MouseButton.LeftButton, buttons=Qt.MouseButton.NoButton,
+    ))
+    assert canvas._mode == ""
+    assert vid.out_point == pytest.approx(out_before - 40 / pps, abs=0.08)
+    assert len(window.undo_stack) == undo_before + 1
+    assert window.dirty
+    window._undo()
+    assert window.project.video_clips[0].out_point == pytest.approx(out_before)
+
+
+def test_ai_even_cut_flow_apply_and_undo(window, qapp, demo_media, monkeypatch):
+    window.project = Project(name="ИИ-тест")
+    add_video(window.project, str(demo_media["long"].resolve()), 6.0, "Длинный")
+    add_video(window.project, str(demo_media["green"].resolve()), 1.5, "Зелёный")
+    window._refresh_all()
+    p = window.project
+    first_id = p.video_clips[0].id
+    window._on_timeline_selection(first_id)
+    clip = p.video_clips[0]
+    import vertcut.ui.main_window as mw
+
+    class FakeAI:
+        class DialogCode:
+            Accepted = QDialog.DialogCode.Accepted
+
+        def __init__(self, project, selected_video, api_key, parent):
+            self.result_data = {
+                "engine": "even", "clip_id": first_id,
+                "target_duration": 3.0, "max_clips": 2, "placement": "replace",
+            }
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    class FakeConfirm:
+        class DialogCode:
+            Accepted = QDialog.DialogCode.Accepted
+
+        def __init__(self, *args, **kwargs):
+            self.args = args
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(mw, "AICutDialog", FakeAI)
+    monkeypatch.setattr(mw, "AIConfirmDialog", FakeConfirm)
+    old_duration = p.video_duration
+    window._ai_cut_dialog()
+    assert len(window.project.video_clips) == 3  # 2 момента по 3 с + второй исходный клип
+    assert window.project.video_clips[0].out_point - window.project.video_clips[0].in_point == pytest.approx(3.0, abs=0.1)
+    assert window.project.video_duration == pytest.approx(old_duration, abs=0.05)
+    assert window.undo_btn.isEnabled()
+    window._undo()
+    assert len(window.project.video_clips) == 2
+    assert window.project.video_clips[0].in_point == pytest.approx(0.0)
+    assert window.project.video_clips[0].id == clip.id
+
+
+def test_ai_even_cut_flow_restores_original_first_clip(window, qapp, demo_media, monkeypatch):
+    # Отдельный короткий тест, что Undo возвращает исходный id и границы.
+    window.project = Project(name="ИИ-тест 2")
+    add_video(window.project, str(demo_media["long"].resolve()), 6.0, "Длинный")
+    add_video(window.project, str(demo_media["green"].resolve()), 1.5, "Зелёный")
+    window._refresh_all()
+    original = window.project.video_clips[0]
+    orig_id, orig_in, orig_out = original.id, original.in_point, original.out_point
+    window._on_timeline_selection(orig_id)
+    import vertcut.ui.main_window as mw
+
+    class FakeAI:
+        class DialogCode:
+            Accepted = QDialog.DialogCode.Accepted
+
+        def __init__(self, *args, **kwargs):
+            self.result_data = {"engine": "even", "clip_id": orig_id, "target_duration": 3.0, "max_clips": 2, "placement": "after"}
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    class FakeConfirm:
+        class DialogCode:
+            Accepted = QDialog.DialogCode.Accepted
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(mw, "AICutDialog", FakeAI)
+    monkeypatch.setattr(mw, "AIConfirmDialog", FakeConfirm)
+    window._ai_cut_dialog()
+    assert len(window.project.video_clips) == 4
+    assert window.project.video_clips[0].id == orig_id
+    window._undo()
+    assert window.project.video_clips[0].id == orig_id
+    assert window.project.video_clips[0].in_point == pytest.approx(orig_in)
+    assert window.project.video_clips[0].out_point == pytest.approx(orig_out)
+    assert len(window.project.video_clips) == 2
+
+
+def test_export_from_ui_writes_valid_vertical_mp4(window, qapp, demo_media, tmp_path, monkeypatch):
+    add_demo(window, demo_media, caps=True)
+    # Пересоберём простой проект: только blue.mp4 (2 с) + звук и субтитр.
+    window.project = Project(name="Экспорт-тест")
+    add_video(window.project, str(demo_media["blue"].resolve()), 2.0, "Синий")
+    a = add_audio(window.project, str(demo_media["voice"].resolve()), 2.0, kind="voice", title="Голос")
+    set_captions(window.project, a.id, [Caption(0.0, 1.8, "привет мир", [CaptionWord(0.1, 0.8, "привет"), CaptionWord(0.85, 1.4, "мир")])])
+    window.project.audio_clips[0].captions_enabled = True
+    window.selected_id = ""
+    window.current_time = 0.5
+    window._refresh_all()
+    out = tmp_path / "result.mp4"
+
+    def fake_execute(title, initial_text, func, cancel_event=None, cancelable=False, pass_progress=True):
+        try:
+            return "ok", func(lambda value: None)
+        except Exception as exc:  # noqa: BLE001
+            return "error", str(exc)
+
+    monkeypatch.setattr(window, "_execute_task", fake_execute)
+    assert window._export_to_file(str(out), announce=False) is True
+    assert out.exists() and out.stat().st_size > 20_000
+    info = media.probe_media(out)
+    assert info.has_video and info.has_audio
+    assert (info.width, info.height) == (1080, 1920)
+    assert abs(info.duration - 2.0) < 0.15
+    # В кадре на 0.35 с должны быть жёлтые/белые пиксели сожжённого субтитра на синем фоне.
+    frame_png = tmp_path / "frame.png"
+    subprocess.run([str(find_tool("ffmpeg")), "-y", "-hide_banner", "-loglevel", "error", "-ss", "0.35", "-i", str(out),
+                    "-frames:v", "1", str(frame_png)], check=True)
+    im = Image.open(frame_png).convert("RGB")
+    lower = im.crop((0, int(im.height * 0.55), im.width, im.height))
+    bright = sum(1 for r, g, b in lower.getdata() if r > 200 and g > 180)  # белый или жёлтый текст
+    assert bright > 500, "Субтитры не попали в экспортированный кадр"
+    # Отключаем общий показ — субтитр не должен появиться (белых пикселей мало).
+    window.project.subtitles_enabled = False
+    window._refresh_all()
+    out2 = tmp_path / "result_nosubs.mp4"
+    assert window._export_to_file(str(out2), announce=False) is True
+    frame2 = tmp_path / "frame2.png"
+    subprocess.run([str(find_tool("ffmpeg")), "-y", "-hide_banner", "-loglevel", "error", "-ss", "0.35", "-i", str(out2),
+                    "-frames:v", "1", str(frame2)], check=True)
+    im2 = Image.open(frame2).convert("RGB")
+    lower2 = im2.crop((0, int(im2.height * 0.55), im2.width, im2.height))
+    bright2 = sum(1 for r, g, b in lower2.getdata() if r > 200 and g > 180)
+    assert bright2 < 100
+
+
+def test_save_open_new_project_flow(window, qapp, demo_media, tmp_path, monkeypatch):
+    add_demo(window, demo_media)
+    window.project.name = "Сохраняемый проект"
+    target = tmp_path / "saved.vcut"
+    import vertcut.ui.main_window as mw
+    monkeypatch.setattr(mw.QFileDialog, "getSaveFileName", lambda *a, **k: (str(target), ""))
+    assert window._save_project_as() is True
+    assert target.exists()
+    assert window.dirty is False
+    assert "Сохраняемый проект" in target.read_text(encoding="utf-8")
+    # Меняем и открываем сохранённый.
+    window.project.video_clips.clear()
+    window._refresh_all()
+    monkeypatch.setattr(window, "_confirm_discard", lambda: True)
+    window._open_project_path(str(target))
+    assert len(window.project.video_clips) == 2
+    assert window.project.name == "Сохраняемый проект"
+    assert window.dirty is False
+    # Новый проект очищает всё.
+    window._new_project()
+    assert window.project.duration == 0
+    assert window.selected_id == ""
+    assert not window.undo_stack and not window.redo_stack
+    assert not window.dirty
+
+
+def test_trim_spin_validation_through_ui(window, qapp, demo_media, monkeypatch):
+    add_demo(window, demo_media)
+    p = window.project
+    vid = p.video_clips[0]
+    window._on_timeline_selection(vid.id)
+    window.video_in_spin.setValue(1.5)
+    window.video_out_spin.setValue(0.5)  # перевёрнутый диапазон
+    messages = []
+    monkeypatch.setattr("vertcut.ui.main_window.QMessageBox.warning", lambda *a, **k: messages.append(a))
+    window._apply_trim("video")
+    assert messages, "Должно появиться предупреждение о слишком коротком фрагменте"
+    assert vid.in_point == 0.0 and vid.out_point == 2.0  # модель не изменилась
+
+
+def test_preview_audio_wav_mixes_video_and_audio_tracks(window, demo_media, tmp_path):
+    add_demo(window, demo_media)
+    from vertcut import preview_audio
+    import array
+    import math
+    import wave
+
+    out = tmp_path / "preview.wav"
+    result = preview_audio.render_preview_audio(window.project, out)
+    assert Path(result) == out.resolve() and out.exists()
+    with wave.open(str(out), "rb") as w:
+        assert w.getnchannels() == 2
+        assert w.getframerate() == 48000
+        assert w.getsampwidth() == 2
+        duration = w.getnframes() / w.getframerate()
+        raw = w.readframes(w.getnframes())
+    assert duration == pytest.approx(3.5, abs=0.08)
+    samples = array.array("h")
+    samples.frombytes(raw)
+    step = max(1, len(samples) // 5000)
+    chunk = samples[::step]
+    rms = math.sqrt(sum(x * x for x in chunk) / max(1, len(chunk)))
+    assert rms > 100, "Звук превью не должен быть тишиной"
+
+
+def test_playback_timer_advances_and_pause_stops(window, qapp, demo_media, monkeypatch):
+    add_demo(window, demo_media)
+    # В этом тесте проверяем именно таймер картинки; звук проверяется отдельным тестом.
+    monkeypatch.setattr(window, "_ensure_preview_player", lambda: None)
+    window._toggle_play()
+    assert window._playing
+    pump(qapp, 280)
+    assert window._playing
+    assert window.current_time > 0.12
+    assert window.play_btn._playing is True
+    paused_at = window.current_time
+    window._toggle_play()
+    assert not window._playing
+    assert window.play_btn._playing is False
+    pump(qapp, 120)
+    assert window.current_time == pytest.approx(paused_at, abs=0.04)
+    # Повторный Play продолжает с места паузы.
+    window._toggle_play()
+    pump(qapp, 120)
+    assert window.current_time > paused_at
+    window._toggle_play()
+    assert not window._playing

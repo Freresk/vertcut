@@ -1,0 +1,35 @@
+VertoCut — сторонние компоненты
+================================
+
+Исходный код VertCut распространяется по лицензии MIT (см. LICENSE).
+Установщик включает следующие сторонние компоненты, каждый — на условиях
+собственной лицензии:
+
+1. Python 3.13 (Python Software Foundation License 2.0)
+   https://www.python.org/psf/license/
+2. Qt 6 / PySide6 6.12 и Shiboken6 (LGPL v3 / GPL v3 / коммерческая)
+   https://www.qt.io/licensing/ — https://doc.qt.io/qtforpython-6/licenses.html
+   Библиотеки Qt поставляются без изменений; замена LGPL-компонентов
+   допускается условиями LGPL.
+3. FFmpeg 9.1 essentials build (лицензия сборки — GPL v3; см. `ffmpeg -L`)
+   https://ffmpeg.org/legal.html — https://ffmpeg.org/download.html
+   Используется как отдельная программа через командную строку.
+4. faster-whisper 1.2.1 (MIT) — https://github.com/SYSTRAN/faster-whisper
+5. CTranslate2 4.9.4 (MIT) — https://github.com/OpenNMT/CTranslate2
+6. PyAV 19.1.0 (BSD-3-Clause) — https://github.com/PyAV-Org/PyAV
+7. Whisper small model от OpenAI (MIT) — https://github.com/openai/whisper
+   Локальная конвертированная модель faster-whisper-small (Systran).
+8. NumPy (BSD-3-Clause), Pillow (MIT-CMU), Requests (Apache-2.0),
+   urllib3 (MIT), certifi (MPL-2.0), charset-normalizer (MIT), idna (BSD-3-Clause),
+   Tokenizers и Hugging Face Hub (Apache-2.0), pydantic (MIT), tqdm (MIT/MPL-2.0),
+   filelock (Unlicense), fsspec (BSD-3-Clause), httpx/httpcore/h11 (BSD-3-Clause),
+   AnyIO (MIT), psutil (BSD-3-Clause), hf_xet (Apache-2.0), colorama (BSD-3-Clause),
+   click (BSD-3-Clause), packaging (Apache-2.0/BSD-2-Clause).
+9. Шрифт Montserrat (SIL Open Font License 1.1)
+   https://github.com/JulietaUla/Montserrat — автор Julieta Ula.
+10. Inno Setup 6 (используется только для сборки установщика; сами
+    установленные файлы Inno Setup не включают) — https://jrsoftware.org/isinfo.php
+
+DeepSeek API является внешним необязательным сервисом. VertCut не содержит
+API-ключей и не передаёт видео или аудио в DeepSeek: при ИИ-нарезке туда
+отправляется только текст локально распознанной речи и таймкоды.
