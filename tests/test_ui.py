@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -486,53 +487,226 @@ def test_trim_spin_validation_through_ui(window, qapp, demo_media, monkeypatch):
     assert vid.in_point == 0.0 and vid.out_point == 2.0  # модель не изменилась
 
 
-def test_preview_audio_wav_mixes_video_and_audio_tracks(window, demo_media, tmp_path):
+def wait_until(qapp, condition, timeout: float = 12.0, step: int = 25) -> bool:
+    import time as _time
+
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        qapp.processEvents()
+        if condition():
+            return True
+        pump(qapp, step)
+    qapp.processEvents()
+    return bool(condition())
+
+
+def _frame_hash(window) -> str:
+    image = window.preview._frame
+    if image is None or image.isNull():
+        return ""
+    import hashlib
+
+    return hashlib.md5(bytes(image.constBits())).hexdigest()
+
+
+def test_preview_proxy_plays_and_seeks_quickly(window, qapp, demo_media):
+    """Превью: прокси готовится в фоне, перемотка на паузе быстрая, воспроизведение идёт."""
+    add_demo(window, demo_media, caps=True)
+    fp = window._current_proxy_fp()
+    assert wait_until(qapp, lambda: window._proxy_ready_fp == fp and window._proxy_loaded_fp == fp, 15.0), "Прокси не подготовился"
+    proxy = Path(window._proxy_ready_path)
+    assert proxy.exists() and proxy.stat().st_size > 1000
+    window._seek_to(1.0)
+    assert wait_until(qapp, lambda: window.preview._frame is not None, 2.5)
+    pump(qapp, 100)
+    h1 = _frame_hash(window)
+    t0 = time.monotonic()
+    window._seek_to(2.8)  # второй клип зелёного цвета — кадр обязан измениться
+    changed = wait_until(qapp, lambda: _frame_hash(window) not in ("", h1), 2.0, step=15)
+    elapsed = time.monotonic() - t0
+    assert changed, "Кадр при перемотке не обновился"
+    assert elapsed < 1.0, f"Перемотка слишком медленная: {elapsed:.2f} с"
+    assert window.current_time == pytest.approx(2.8)
+
+    window._seek_to(0.2)
+    pump(qapp, 150)
+    before = window.current_time
+    window._toggle_play()
+    assert window._playing and window.play_btn._playing is True
+    pump(qapp, 1100)
+    assert window._playing, "Воспроизведение преждевременно остановилось"
+    assert window.current_time > before + 0.55, "Курсор не движется во время воспроизведения"
+    window._toggle_play()
+    assert not window._playing and window.play_btn._playing is False
+    paused = window.current_time
+    pump(qapp, 160)
+    assert window.current_time == pytest.approx(paused, abs=0.12)
+
+
+def test_video_source_audio_toggle_changes_project_and_proxy_fingerprint(window, qapp, demo_media):
     add_demo(window, demo_media)
-    from vertcut import preview_audio
-    import array
-    import math
-    import wave
-
-    out = tmp_path / "preview.wav"
-    result = preview_audio.render_preview_audio(window.project, out)
-    assert Path(result) == out.resolve() and out.exists()
-    with wave.open(str(out), "rb") as w:
-        assert w.getnchannels() == 2
-        assert w.getframerate() == 48000
-        assert w.getsampwidth() == 2
-        duration = w.getnframes() / w.getframerate()
-        raw = w.readframes(w.getnframes())
-    assert duration == pytest.approx(3.5, abs=0.08)
-    samples = array.array("h")
-    samples.frombytes(raw)
-    step = max(1, len(samples) // 5000)
-    chunk = samples[::step]
-    rms = math.sqrt(sum(x * x for x in chunk) / max(1, len(chunk)))
-    assert rms > 100, "Звук превью не должен быть тишиной"
+    vid = window.project.video_clips[0]
+    window._on_timeline_selection(vid.id)
+    assert window.video_source_audio_check.isChecked()
+    fp_before = window._current_proxy_fp()
+    window.video_source_audio_check.setChecked(False)
+    qapp.processEvents()
+    assert window.project.video_clips[0].mute_source_audio is True
+    assert window._current_proxy_fp() != fp_before
+    assert window.dirty
+    window._undo()
+    assert window.project.video_clips[0].mute_source_audio is False
 
 
-def test_playback_timer_advances_and_pause_stops(window, qapp, demo_media, monkeypatch):
-    add_demo(window, demo_media)
-    # В этом тесте проверяем именно таймер картинки; звук проверяется отдельным тестом.
-    monkeypatch.setattr(window, "_ensure_preview_player", lambda: None)
-    window._toggle_play()
-    assert window._playing
-    pump(qapp, 280)
-    assert window._playing
-    assert window.current_time > 0.12
-    assert window.play_btn._playing is True
-    paused_at = window.current_time
-    window._toggle_play()
-    assert not window._playing
-    assert window.play_btn._playing is False
-    pump(qapp, 120)
-    assert window.current_time == pytest.approx(paused_at, abs=0.04)
-    # Повторный Play продолжает с места паузы.
-    window._toggle_play()
-    pump(qapp, 120)
-    assert window.current_time > paused_at
-    window._toggle_play()
-    assert not window._playing
+class _FakeExtractDialog:
+    class DialogCode:
+        Accepted = QDialog.DialogCode.Accepted
+
+    mode = "add"
+    mute = True
+    last_args: tuple | None = None
+
+    def __init__(self, title, video_start, audio_duration, parent=None):
+        type(self).last_args = (title, video_start, audio_duration, parent)
+        self.result_data = {"mode": type(self).mode, "mute": type(self).mute}
+
+    def exec(self):
+        return QDialog.DialogCode.Accepted
+
+
+def _synchronous_task_runner():
+    def fake_execute(title, initial_text, func, cancel_event=None, cancelable=False, pass_progress=True):
+        try:
+            return "ok", func(lambda value: None)
+        except Exception as exc:  # noqa: BLE001
+            return "error", str(exc)
+
+    return fake_execute
+
+
+def test_extract_audio_adds_aligned_track_and_undoes(window, qapp, demo_media, monkeypatch):
+    import vertcut.ui.main_window as mw
+
+    p = Project(name="Извлечение звука")
+    v1 = add_video(p, str(demo_media["blue"].resolve()), 2.0, "Синий")
+    v2 = add_video(p, str(demo_media["green"].resolve()), 1.5, "Зелёный")
+    add_audio(p, str(demo_media["voice"].resolve()), 2.0, kind="voice", title="Голос")
+    window.project = p
+    window.selected_id = v2.id
+    window._refresh_all()
+    fake = type("FakeExtract", (_FakeExtractDialog,), {"mode": "add", "mute": True, "last_args": None})
+    monkeypatch.setattr(mw, "ExtractAudioDialog", fake)
+    monkeypatch.setattr(window, "_execute_task", _synchronous_task_runner())
+    messages = []
+    monkeypatch.setattr(mw.QMessageBox, "warning", lambda *a, **k: messages.append(("warning", a)))
+    monkeypatch.setattr(mw.QMessageBox, "information", lambda *a, **k: messages.append(("info", a)))
+    window._extract_audio_from_selected()
+    qapp.processEvents()
+    assert not messages, messages
+    assert fake.last_args is not None
+    # Аудиоряд был ровно 2.0 с, видео №2 начинается в 2.0 с — вставка синхронная, без тишины.
+    assert len(window.project.audio_clips) == 2
+    extracted = window.project.audio_clips[-1]
+    assert extracted.kind == "voice" and extracted.captions_enabled is True
+    assert "— звук" in extracted.title
+    assert window.project.start_of(extracted.id) == pytest.approx(2.0)
+    assert Path(extracted.path).exists() and Path(extracted.path).stat().st_size > 1000
+    assert window.project.video_clips[1].mute_source_audio is True
+    assert window.selected_id == extracted.id
+    assert window.current_time == pytest.approx(2.0)
+    assert window.dirty and window.undo_btn.isEnabled()
+    window._undo()
+    assert window.project.video_clips[1].mute_source_audio is False
+    assert len(window.project.audio_clips) == 1
+
+
+def test_extract_audio_creates_separate_track_aligned_to_video(window, qapp, demo_media, monkeypatch):
+    import vertcut.ui.main_window as mw
+
+    p = Project(name="Извлечение на отдельную дорожку")
+    add_video(p, str(demo_media["blue"].resolve()), 2.0, "Синий")
+    v2 = add_video(p, str(demo_media["green"].resolve()), 1.5, "Зелёный")
+    window.project = p
+    window.selected_id = v2.id
+    window._refresh_all()
+    fake = type("FakeExtract", (_FakeExtractDialog,), {"mode": "add", "mute": True, "last_args": None})
+    monkeypatch.setattr(mw, "ExtractAudioDialog", fake)
+    monkeypatch.setattr(window, "_execute_task", _synchronous_task_runner())
+    monkeypatch.setattr(mw.QMessageBox, "warning", lambda *a, **k: None)
+    monkeypatch.setattr(mw.QMessageBox, "information", lambda *a, **k: None)
+    window._extract_audio_from_selected()
+    qapp.processEvents()
+    assert fake.last_args[1] == pytest.approx(2.0)
+    clips = window.project.audio_clips
+    assert len(clips) == 1
+    extracted = clips[0]
+    assert "— звук" in extracted.title and extracted.kind == "voice"
+    assert extracted.track == 0 and extracted.start == pytest.approx(2.0)
+    assert window.project.audio_duration == pytest.approx(3.5)
+    assert window.project.start_of(extracted.id) == pytest.approx(2.0)
+    assert window.project.video_clips[1].mute_source_audio is True
+    # В таймлайне теперь две видеодорожки (V1) и отдельная звуковая A1.
+    assert len(window.project.audio_lanes()) == 1
+    assert window.selected_id == extracted.id
+    window._undo()
+    assert len(window.project.audio_clips) == 0
+    assert window.project.video_clips[1].mute_source_audio is False
+
+
+def test_extract_audio_overlaps_existing_sounds_on_new_lane(window, qapp, demo_media, monkeypatch):
+    import vertcut.ui.main_window as mw
+
+    p = Project(name="Извлечение поверх музыки")
+    add_video(p, str(demo_media["blue"].resolve()), 2.0, "Синий")
+    v2 = add_video(p, str(demo_media["green"].resolve()), 1.5, "Зелёный")
+    add_audio(p, str(demo_media["voice"].resolve()), 2.0, kind="voice", title="Голос", track=0, start=0.0)
+    add_audio(p, str(demo_media["music"].resolve()), 2.0, kind="music", title="Музыка", track=1, start=0.0)
+    window.project = p
+    window.selected_id = v2.id
+    window._refresh_all()
+    fake = type("FakeExtract", (_FakeExtractDialog,), {"mode": "add", "mute": True, "last_args": None})
+    monkeypatch.setattr(mw, "ExtractAudioDialog", fake)
+    monkeypatch.setattr(window, "_execute_task", _synchronous_task_runner())
+    monkeypatch.setattr(mw.QMessageBox, "warning", lambda *a, **k: None)
+    monkeypatch.setattr(mw.QMessageBox, "information", lambda *a, **k: None)
+    window._extract_audio_from_selected()
+    qapp.processEvents()
+    assert fake.last_args[1:3] == pytest.approx((2.0, 2.0))
+    clips = window.project.audio_clips
+    assert len(clips) == 3 and clips[0].title == "Голос" and clips[1].title == "Музыка"
+    extracted = clips[2]
+    # Даже при уже занятом времени звук встаёт на новую дорожку A3 синхронно видео.
+    assert extracted.track == 2
+    assert window.project.start_of(extracted.id) == pytest.approx(2.0)
+    assert window.project.audio_duration == pytest.approx(3.5)
+    assert window.project.audio_track_count == 3
+    assert window.project.video_clips[1].mute_source_audio is True
+
+
+def test_extract_audio_save_to_wav_does_not_change_project(window, qapp, demo_media, tmp_path, monkeypatch):
+    import vertcut.ui.main_window as mw
+    from PySide6.QtWidgets import QFileDialog
+
+    p = Project(name="Сохранение WAV")
+    v1 = add_video(p, str(demo_media["blue"].resolve()), 2.0, "Синий")
+    window.project = p
+    window.selected_id = v1.id
+    window._refresh_all()
+    target = tmp_path / "extracted_sound.wav"
+    fake = type("FakeExtract", (_FakeExtractDialog,), {"mode": "save", "mute": False, "last_args": None})
+    monkeypatch.setattr(mw, "ExtractAudioDialog", fake)
+    monkeypatch.setattr(window, "_execute_task", _synchronous_task_runner())
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(target), "")))
+    messages = []
+    monkeypatch.setattr(mw.QMessageBox, "information", lambda *a, **k: messages.append(a))
+    monkeypatch.setattr(mw.QMessageBox, "warning", lambda *a, **k: messages.append(("warning", a)))
+    window._extract_audio_from_selected()
+    qapp.processEvents()
+    assert target.exists() and target.stat().st_size > 1000
+    assert len(window.project.audio_clips) == 0
+    assert window.project.video_clips[0].mute_source_audio is False
+    assert len(window.undo_stack) == 0
+    assert messages and messages[0][1] == "Звук сохранён"
 
 
 def test_add_video_music_and_voice_buttons_open_dialogs_without_errors(window, qapp, demo_media, monkeypatch):
@@ -596,3 +770,107 @@ def test_export_dialog_uses_existing_default_folder(window, qapp, demo_media, tm
     assert captured and Path(captured[0]).parent.is_dir()
     assert captured[0].lower().endswith(".mp4")
     assert exported == [str(target)]
+
+
+def test_overlay_button_adds_video_track_and_layer_controls_apply(window, qapp, demo_media, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    add_demo(window, demo_media)
+    window.current_time = 0.75
+    calls: list[tuple[str, str]] = []
+
+    def fake_open(parent, title, start, filters):
+        calls.append((title, str(start)))
+        return ([str(demo_media["green"])], "")
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", staticmethod(fake_open))
+    window.overlay_video_btn.click()
+    qapp.processEvents()
+    assert calls and calls[0][0] == "Наложить видео поверх" and Path(calls[0][1]).is_dir()
+    p = window.project
+    assert p.video_track_count == 2
+    ov = next(c for c in p.video_clips if c.track == 1)
+    assert window.selected_id == ov.id
+    assert ov.start == pytest.approx(0.75)
+    assert ov.duration == pytest.approx(1.5)
+    assert ov.scale == pytest.approx(0.45)
+    assert ov.x == pytest.approx(0.72) and ov.y == pytest.approx(0.28)
+    assert ov.mute_source_audio is True
+    assert [l["kind"] for l in window.timeline.canvas._lanes()] == ["video", "video", "audio"]
+    assert window.video_scale_spin.isEnabled() and window.video_scale_spin.value() == pytest.approx(45.0)
+    assert window.video_layer_start_spin.value() == pytest.approx(0.75)
+    assert window.inspector_scroll.horizontalScrollBar().maximum() == 0, "Свойства не должны обрезаться по горизонтали"
+
+    window.video_layer_start_spin.setValue(1.2)
+    window.video_scale_spin.setValue(60.0)
+    window.video_pos_x_spin.setValue(30.0)
+    window.video_pos_y_spin.setValue(40.0)
+    undo_before = len(window.undo_stack)
+    window.video_layer_apply_btn.click()
+    qapp.processEvents()
+    ov = next(c for c in window.project.video_clips if c.id == ov.id)
+    assert ov.start == pytest.approx(1.2)
+    assert ov.scale == pytest.approx(0.6)
+    assert ov.x == pytest.approx(0.3) and ov.y == pytest.approx(0.4)
+    assert len(window.undo_stack) == undo_before + 1
+    window._undo()
+    ov = next(c for c in window.project.video_clips if c.id == ov.id)
+    assert ov.start == pytest.approx(0.75) and ov.scale == pytest.approx(0.45)
+    assert ov.x == pytest.approx(0.72) and ov.y == pytest.approx(0.28)
+
+
+def test_new_sounds_get_own_audio_tracks_and_can_start_at_different_times(window, qapp, demo_media):
+    add_demo(window, demo_media)  # озвучка на A1
+    assert window.project.audio_track_count == 1
+    window._add_audio_files([str(demo_media["music"])], "music")
+    qapp.processEvents()
+    p = window.project
+    assert p.audio_track_count == 2
+    music = next(c for c in p.audio_clips if c.kind == "music")
+    voice = next(c for c in p.audio_clips if c.kind == "voice")
+    assert music.track == 1 and voice.track == 0
+    assert music.start == pytest.approx(0.0) and voice.start == pytest.approx(0.0)
+    assert p.audio_duration == pytest.approx(2.0)  # оба звука играют параллельно
+    assert window.selected_id == music.id
+    window.audio_start_spin.setValue(0.75)
+    undo_before = len(window.undo_stack)
+    window.audio_start_apply_btn.click()
+    qapp.processEvents()
+    music = next(c for c in window.project.audio_clips if c.id == music.id)
+    assert music.start == pytest.approx(0.75)
+    assert window.project.audio_duration == pytest.approx(2.75)
+    assert len(window.undo_stack) == undo_before + 1
+    window._undo()
+    music = next(c for c in window.project.audio_clips if c.id == music.id)
+    assert music.start == pytest.approx(0.0)
+
+
+def test_preview_proxy_shows_overlay_video_at_its_position_and_time(window, qapp, demo_media):
+    p = Project(name="PiP превью")
+    add_video(p, str(demo_media["blue"].resolve()), 2.0, "Синий фон")
+    ov = add_video(
+        p, str(demo_media["green"].resolve()), 1.5, "Зелёный поверх",
+        track=1, start=0.5, scale=0.5, x=0.25, y=0.25, mute_source_audio=True,
+    )
+    window.project = p
+    window.selected_id = ov.id
+    window.current_time = 0.2
+    window._refresh_all()
+    fp = window._current_proxy_fp()
+    assert wait_until(qapp, lambda: window._proxy_ready_fp == fp and window._proxy_loaded_fp == fp, 15.0)
+
+    def pixel(x: int, y: int):
+        image = window.preview._frame
+        assert image is not None and not image.isNull()
+        return image.pixelColor(x, y)
+
+    window._seek_to(0.2)
+    assert wait_until(qapp, lambda: (c := pixel(90, 160)).blue() > c.red(), 2.5, step=20)
+    c = pixel(90, 160)  # до начала наложения в (90,160) — синий фон
+    assert c.blue() > c.red()
+    window._seek_to(1.0)
+    assert wait_until(qapp, lambda: (c := pixel(90, 160)).green() > c.blue(), 2.5, step=20)
+    c = pixel(90, 160)  # внутри PiP (центр 25%/25%, ширина 50%) — зелёный
+    assert c.green() > c.blue() and c.green() > c.red()
+    c2 = pixel(300, 560)  # вне PiP — синий фон
+    assert c2.blue() > c2.red()

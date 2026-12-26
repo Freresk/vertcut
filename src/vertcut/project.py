@@ -1,7 +1,7 @@
 """Модель проекта VertCut и чистые операции монтажа.
 
-В модели нет Qt: её можно тестировать отдельно. Видео и аудио хранятся
-последовательными списками клипов. Аудиодорожка начинается с нуля таймлайна.
+В модели нет Qt: её можно тестировать отдельно. Клипы хранятся плоскими
+списками с полями track и start: видео- и аудиодорожки идут параллельно.
 Субтитры каждого аудиоклипа хранятся в координатах исходного файла; это
 позволяет разрезать и обрезать озвучку, не теряя привязку слов к звуку.
 """
@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 PROJECT_FORMAT = "vertcut-project"
-PROJECT_VERSION = 1
+PROJECT_VERSION = 2
 PROJECT_EXTENSION = ".vcut"
 MIN_CLIP_DURATION = 0.20
 
@@ -97,6 +97,12 @@ class VideoClip:
     source_duration: float
     in_point: float = 0.0
     out_point: float = 0.0
+    mute_source_audio: bool = False
+    track: int = 0
+    start: float = 0.0
+    scale: float = 1.0
+    x: float = 0.5
+    y: float = 0.5
     id: str = field(default_factory=new_id)
 
     def __post_init__(self) -> None:
@@ -104,6 +110,12 @@ class VideoClip:
             self.out_point = float(self.source_duration)
         self.in_point = _clamp(self.in_point, 0.0, max(0.0, self.source_duration - MIN_CLIP_DURATION))
         self.out_point = _clamp(self.out_point, self.in_point + MIN_CLIP_DURATION, self.source_duration)
+        self.mute_source_audio = bool(self.mute_source_audio)
+        self.track = max(0, int(self.track))
+        self.start = max(0.0, float(self.start))
+        self.scale = _clamp(float(self.scale), 0.1, 3.0)
+        self.x = _clamp(float(self.x), 0.0, 1.0)
+        self.y = _clamp(float(self.y), 0.0, 1.0)
 
     @property
     def duration(self) -> float:
@@ -117,6 +129,12 @@ class VideoClip:
             "source_duration": round(self.source_duration, 4),
             "in_point": round(self.in_point, 4),
             "out_point": round(self.out_point, 4),
+            "mute_source_audio": bool(self.mute_source_audio),
+            "track": int(self.track),
+            "start": round(self.start, 4),
+            "scale": round(self.scale, 4),
+            "x": round(self.x, 4),
+            "y": round(self.y, 4),
         }
 
     @classmethod
@@ -128,6 +146,12 @@ class VideoClip:
             source_duration=float(data.get("source_duration", 0.0)),
             in_point=float(data.get("in_point", 0.0)),
             out_point=float(data.get("out_point", data.get("source_duration", 0.0))),
+            mute_source_audio=bool(data.get("mute_source_audio", False)),
+            track=int(data.get("track", 0) or 0),
+            start=float(data.get("start", 0.0) or 0.0),
+            scale=float(data.get("scale", 1.0) if data.get("scale") is not None else 1.0),
+            x=float(data.get("x", 0.5) if data.get("x") is not None else 0.5),
+            y=float(data.get("y", 0.5) if data.get("y") is not None else 0.5),
         )
 
 
@@ -141,6 +165,8 @@ class AudioClip:
     kind: str = "voice"  # voice | music
     captions_enabled: bool = True
     captions: list[Caption] = field(default_factory=list)
+    track: int = 0
+    start: float = 0.0
     id: str = field(default_factory=new_id)
 
     def __post_init__(self) -> None:
@@ -151,6 +177,8 @@ class AudioClip:
         if self.kind not in ("voice", "music"):
             self.kind = "voice"
         self.captions_enabled = bool(self.captions_enabled)
+        self.track = max(0, int(self.track))
+        self.start = max(0.0, float(self.start))
 
     @property
     def duration(self) -> float:
@@ -174,6 +202,8 @@ class AudioClip:
             "kind": self.kind,
             "captions_enabled": self.captions_enabled,
             "captions": [c.to_dict() for c in self.captions],
+            "track": int(self.track),
+            "start": round(self.start, 4),
         }
 
     @classmethod
@@ -188,6 +218,8 @@ class AudioClip:
             kind=str(data.get("kind", "voice")),
             captions_enabled=bool(data.get("captions_enabled", str(data.get("kind", "voice")) == "voice")),
             captions=[Caption.from_dict(c) for c in data.get("captions", [])],
+            track=int(data.get("track", 0) or 0),
+            start=float(data.get("start", 0.0) or 0.0),
         )
 
 
@@ -257,38 +289,96 @@ class Project:
     path: str = field(default="", repr=False, compare=False)
 
     # ---------- длительности и поиск ----------
+    def _sync_layout(self) -> None:
+        """Починить старты у «сырых» списков клипов (старые тесты/импорт без add_video)."""
+        base = sorted((c for c in self.video_clips if c.track == 0), key=lambda c: c.start)
+        cursor = 0.0
+        changed = False
+        for clip in base:
+            if abs(clip.start - cursor) > 1e-7:
+                changed = True
+            cursor += clip.duration
+        if changed:
+            _reflow_track0(self, "video")
+        audio0 = [c for c in self.audio_clips if c.track == 0]
+        if len(audio0) > 1 and all(abs(c.start) <= 1e-9 for c in audio0):
+            # Старый формат: несколько аудиофрагментов без start — последовательная лента A1.
+            _reflow_track0(self, "audio")
+
     @property
     def video_duration(self) -> float:
-        return sum(c.duration for c in self.video_clips)
+        """Конец самой поздней видеодорожки (базовой или наложенной)."""
+        self._sync_layout()
+        return max((c.start + c.duration for c in self.video_clips), default=0.0)
+
+    @property
+    def base_video_duration(self) -> float:
+        """Длительность основного видеоряда (дорожка V1, track=0)."""
+        self._sync_layout()
+        return max((c.start + c.duration for c in self.video_clips if c.track == 0), default=0.0)
 
     @property
     def audio_duration(self) -> float:
-        return sum(c.duration for c in self.audio_clips)
+        """Конец самой поздней аудиодорожки (дорожки идут параллельно)."""
+        self._sync_layout()
+        return max((c.start + c.duration for c in self.audio_clips), default=0.0)
 
     @property
     def duration(self) -> float:
-        """Полная длительность таймлайна: видео и аудио идут с нуля параллельно."""
+        """Полная длительность таймлайна: все дорожки идут параллельно."""
         return max(self.video_duration, self.audio_duration)
+
+    @property
+    def video_track_count(self) -> int:
+        return len({c.track for c in self.video_clips}) or 1
+
+    @property
+    def audio_track_count(self) -> int:
+        return len({c.track for c in self.audio_clips})
 
     def track_clips(self, track: str) -> list[Any]:
         return self.video_clips if track == "video" else self.audio_clips
 
-    def starts(self, track: str) -> list[float]:
-        result: list[float] = []
-        total = 0.0
-        for clip in self.track_clips(track):
-            result.append(total)
-            total += clip.duration
+    def _lanes(self, track: str) -> list[tuple[int, list[Any]]]:
+        self._sync_layout()
+        clips = self.track_clips(track)
+        if track == "video":
+            indices = sorted({0, *(c.track for c in clips)})
+        else:
+            indices = sorted({c.track for c in clips})
+            if not indices:
+                indices = [0]
+        result: list[tuple[int, list[Any]]] = []
+        for index in indices:
+            lane = sorted((c for c in clips if c.track == index), key=lambda c: c.start)
+            result.append((index, lane))
         return result
 
+    def video_lanes(self) -> list[tuple[int, list[VideoClip]]]:
+        """Дорожки видео: (номер, клипы). V1 — основа, V2+ — наложения."""
+        return self._lanes("video")  # type: ignore[return-value]
+
+    def audio_lanes(self) -> list[tuple[int, list[AudioClip]]]:
+        """Аудиодорожки: (номер, клипы), все дорожки звучат параллельно."""
+        return self._lanes("audio")  # type: ignore[return-value]
+
+    def next_video_track(self) -> int:
+        """Номер новой дорожки наложения (V2, V3, ... — не V1)."""
+        used = [c.track for c in self.video_clips if c.track > 0]
+        return (max(used) + 1) if used else 1
+
+    def next_audio_track(self) -> int:
+        """Номер новой аудиодорожки: A1 для первого звука, далее A2, A3…"""
+        used = [c.track for c in self.audio_clips]
+        return (max(used) + 1) if used else 0
+
+    def starts(self, track: str) -> list[float]:
+        return [c.start for c in self.track_clips(track)]
+
     def start_of(self, clip_id: str) -> float | None:
-        for track in ("video", "audio"):
-            total = 0.0
-            for clip in self.track_clips(track):
-                if clip.id == clip_id:
-                    return total
-                total += clip.duration
-        return None
+        self._sync_layout()
+        found = self.find(clip_id)
+        return float(found[2].start) if found else None
 
     def find(self, clip_id: str) -> tuple[str, int, Any] | None:
         for track in ("video", "audio"):
@@ -297,14 +387,24 @@ class Project:
                     return track, index, clip
         return None
 
-    def clip_at(self, track: str, t: float) -> tuple[int, Any, float] | None:
-        """Клип дорожки в момент t (глобальное время), индекс и время внутри клипа."""
-        total = 0.0
+    def clip_at_lane(self, track: str, t: float, track_index: int | None = None) -> tuple[int, Any, float] | None:
+        """Клип на дорожке track_index (или первой подходящей) в момент t."""
+        self._sync_layout()
         for index, clip in enumerate(self.track_clips(track)):
-            end = total + clip.duration
-            if total <= t < end or (index == len(self.track_clips(track)) - 1 and abs(t - end) < 1e-6):
-                return index, clip, _clamp(t - total, 0.0, clip.duration)
-            total = end
+            if track_index is not None and clip.track != track_index:
+                continue
+            end = clip.start + clip.duration
+            if clip.start <= t < end or abs(t - end) < 1e-6:
+                return index, clip, _clamp(t - clip.start, 0.0, clip.duration)
+        return None
+
+    def clip_at(self, track: str, t: float) -> tuple[int, Any, float] | None:
+        """Совместимый поиск: клип на любой дорожке этого типа в момент t."""
+        self._sync_layout()
+        for index, clip in enumerate(self.track_clips(track)):
+            end = clip.start + clip.duration
+            if clip.start <= t < end or abs(t - end) < 1e-6:
+                return index, clip, _clamp(t - clip.start, 0.0, clip.duration)
         return None
 
     def source_time_at(self, track: str, t: float) -> tuple[Any, float] | None:
@@ -315,18 +415,14 @@ class Project:
         return clip, _clamp(clip.in_point + local, clip.in_point, clip.out_point)
 
     def timeline_captions(self) -> list[dict[str, Any]]:
-        """Активные субтитры на таймлайне.
-
-        Каждый элемент: {start, end, text, words:[{start,end,text}], clip_id}.
-        Возвращаются и выключенные фрагменты? Нет — только включённые, с учётом
-        глобального флага. Для предпросмотра/экспорта.
-        """
+        """Активные субтитры на таймлайне с учётом старта каждой аудиодорожки."""
         if not self.subtitles_enabled:
             return []
+        self._sync_layout()
         items: list[dict[str, Any]] = []
-        offset = 0.0
         for clip in self.audio_clips:
             if clip.captions_enabled and clip.captions:
+                offset = clip.start
                 for cap in clip.captions:
                     lo = max(cap.start, clip.in_point)
                     hi = min(cap.end, clip.out_point)
@@ -349,7 +445,6 @@ class Project:
                         "words": mapped_words,
                         "clip_id": clip.id,
                     })
-            offset += clip.duration
         items.sort(key=lambda x: (x["start"], x["end"]))
         return items
 
@@ -403,8 +498,20 @@ class Project:
             subtitles_enabled=bool(data.get("subtitles_enabled", True)),
             subtitle_style=SubtitleStyle.from_dict(data.get("subtitle_style")),
         )
-        project.video_clips = [VideoClip.from_dict(c) for c in data.get("video_clips", []) if isinstance(c, dict)]
-        project.audio_clips = [AudioClip.from_dict(c) for c in data.get("audio_clips", []) if isinstance(c, dict)]
+        raw_video = [c for c in data.get("video_clips", []) if isinstance(c, dict)]
+        raw_audio = [c for c in data.get("audio_clips", []) if isinstance(c, dict)]
+        # Старые проекты (без start/track) хранили видео и аудио одной последовательной
+        # лентой. Раскладываем её на дорожку V1/A1; новые файлы уже содержат раскладку.
+        has_layout = any("start" in c or "track" in c for c in [*raw_video, *raw_audio])
+        project.video_clips = [VideoClip.from_dict(c) for c in raw_video]
+        project.audio_clips = [AudioClip.from_dict(c) for c in raw_audio]
+        if not has_layout:
+            _reflow_track0(project, "video")
+            _reflow_track0(project, "audio")
+        else:
+            _reflow_track0(project, "video")
+            _sort_by_lane(project, "video")
+            _sort_by_lane(project, "audio")
         return project
 
     def clone(self) -> "Project":
@@ -466,13 +573,34 @@ def load_project(path: str | os.PathLike[str]) -> Project:
 # ---------------------- Операции монтажа ----------------------
 
 
+def _sort_by_lane(project: Project, kind: str) -> None:
+    project.track_clips(kind).sort(key=lambda c: (int(c.track), float(c.start)))
+
+
+def _reflow_track0(project: Project, kind: str) -> None:
+    """Основной видеоряд V1 всегда непрерывен; для аудио это только импорт старых проектов."""
+    base = sorted((c for c in project.track_clips(kind) if c.track == 0), key=lambda c: c.start)
+    cursor = 0.0
+    for clip in base:
+        clip.start = cursor
+        cursor += clip.duration
+    _sort_by_lane(project, kind)
+
+
+def _lane_clips(project: Project, kind: str, track_index: int) -> list[Any]:
+    return sorted(
+        (c for c in project.track_clips(kind) if c.track == track_index),
+        key=lambda c: c.start,
+    )
+
+
+def _lane_end(project: Project, kind: str, track_index: int) -> float:
+    return max((c.start + c.duration for c in project.track_clips(kind) if c.track == track_index), default=0.0)
+
+
 def _track_start(project: Project, track: str, clip_id: str) -> float | None:
-    total = 0.0
-    for clip in project.track_clips(track):
-        if clip.id == clip_id:
-            return total
-        total += clip.duration
-    return None
+    found = project.find(clip_id)
+    return float(found[2].start) if found else None
 
 
 def add_video(
@@ -480,17 +608,39 @@ def add_video(
     path: str,
     source_duration: float,
     title: str | None = None,
+    *,
+    track: int = 0,
+    start: float | None = None,
+    scale: float = 1.0,
+    x: float = 0.5,
+    y: float = 0.5,
+    mute_source_audio: bool = False,
 ) -> VideoClip:
+    """Добавить видео. V1 (track=0) — основной видеоряд, track>=1 — наложение поверх."""
     if source_duration < MIN_CLIP_DURATION:
         raise ValueError("Видео слишком короткое (меньше 0,2 секунды).")
+    track = max(0, int(track))
+    if track == 0:
+        start_at = _lane_end(project, "video", 0)
+    elif start is None:
+        start_at = _lane_end(project, "video", track)
+    else:
+        start_at = max(0.0, float(start))
     clip = VideoClip(
         path=str(path),
         title=title or Path(path).stem,
         source_duration=float(source_duration),
         in_point=0.0,
         out_point=float(source_duration),
+        track=track,
+        start=start_at,
+        scale=scale,
+        x=x,
+        y=y,
+        mute_source_audio=bool(mute_source_audio),
     )
     project.video_clips.append(clip)
+    _sort_by_lane(project, "video")
     return clip
 
 
@@ -501,11 +651,20 @@ def add_audio(
     kind: str = "voice",
     title: str | None = None,
     captions_enabled: bool | None = None,
+    *,
+    track: int = 0,
+    start: float | None = None,
 ) -> AudioClip:
+    """Добавить аудио на дорожку track. Без явного start клип дописывается в конец дорожки."""
     if source_duration < MIN_CLIP_DURATION:
         raise ValueError("Аудио слишком короткое (меньше 0,2 секунды).")
     if kind not in ("voice", "music"):
         kind = "voice"
+    track = max(0, int(track))
+    if start is None:
+        start_at = _lane_end(project, "audio", track)
+    else:
+        start_at = max(0.0, float(start))
     clip = AudioClip(
         path=str(path),
         title=title or Path(path).stem,
@@ -514,8 +673,11 @@ def add_audio(
         out_point=float(source_duration),
         kind=kind,
         captions_enabled=(kind == "voice") if captions_enabled is None else bool(captions_enabled),
+        track=track,
+        start=start_at,
     )
     project.audio_clips.append(clip)
+    _sort_by_lane(project, "audio")
     return clip
 
 
@@ -525,19 +687,30 @@ def trim_clip(
     in_point: float | None = None,
     out_point: float | None = None,
 ) -> tuple[float, float]:
-    """Изменить границы клипа. Возвращает новые (in_point, out_point)."""
+    """Изменить границы клипа. Возвращает новые (in_point, out_point).
+
+    У наложенного видео/аудио (track>0) обрезка слева сдвигает старт так, чтобы
+    правый край остался на месте. Основной видеоряд V1 перестраивается без разрывов.
+    """
     found = project.find(clip_id)
     if not found:
         raise ValueError("Клип не найден.")
-    _, _, clip = found
+    track, _, clip = found
+    old_in = float(clip.in_point)
     new_in = clip.in_point if in_point is None else float(in_point)
     new_out = clip.out_point if out_point is None else float(out_point)
     new_in = _clamp(new_in, 0.0, clip.source_duration - MIN_CLIP_DURATION)
     new_out = _clamp(new_out, 0.0, clip.source_duration)
     if new_out - new_in < MIN_CLIP_DURATION:
         raise ValueError(f"Минимальная длина фрагмента — {MIN_CLIP_DURATION:.1f} с.")
+    if clip.track > 0 and abs(new_in - old_in) > 1e-9:
+        clip.start = max(0.0, clip.start + (new_in - old_in))
     clip.in_point = new_in
     clip.out_point = new_out
+    if track == "video" and clip.track == 0:
+        _reflow_track0(project, "video")
+    else:
+        _sort_by_lane(project, track)
     return new_in, new_out
 
 
@@ -553,8 +726,15 @@ def _split_entity(entity: Any, cut_source: float) -> Any:
         source_duration=entity.source_duration,
         in_point=cut_source,
         out_point=entity.out_point,
+        track=entity.track,
+        start=entity.start,
     )
     entity.out_point = cut_source
+    if isinstance(entity, VideoClip):
+        right.mute_source_audio = entity.mute_source_audio
+        right.scale = entity.scale
+        right.x = entity.x
+        right.y = entity.y
     if isinstance(entity, AudioClip):
         right.kind = entity.kind
         right.captions_enabled = entity.captions_enabled
@@ -562,30 +742,34 @@ def _split_entity(entity: Any, cut_source: float) -> Any:
     return right
 
 
-def split_clip(project: Project, clip_id: str, t: float | None = None) -> str | None:
-    """Разделить конкретный клип.
-
-    t — необязательное глобальное время таймлайна. Если не задано, режем
-    выбранный клип ровно пополам.
-    """
-    found = project.find(clip_id)
-    if not found:
-        return None
+def _split_one(project: Project, found: tuple[str, int, Any], t: float) -> str | None:
     track, index, clip = found
-    start = _track_start(project, track, clip_id) or 0.0
-    if t is None:
-        cut_source = (clip.in_point + clip.out_point) / 2.0
-    else:
-        local = float(t) - start
-        if local <= 0.0 or local >= clip.duration:
-            return None
-        cut_source = clip.in_point + local
+    local = float(t) - float(clip.start)
+    if local <= MIN_CLIP_DURATION - 1e-9 or local >= clip.duration - MIN_CLIP_DURATION + 1e-9:
+        return None
+    cut_source = clip.in_point + local
     try:
         right = _split_entity(clip, cut_source)
     except ValueError:
         return None
+    right.start = clip.start + clip.duration
     project.track_clips(track).insert(index + 1, right)
+    if track == "video" and clip.track == 0:
+        _reflow_track0(project, "video")
+    else:
+        _sort_by_lane(project, track)
     return right.id
+
+
+def split_clip(project: Project, clip_id: str, t: float | None = None) -> str | None:
+    """Разделить конкретный клип. t — глобальное время таймлайна; без t — пополам."""
+    found = project.find(clip_id)
+    if not found:
+        return None
+    clip = found[2]
+    if t is None:
+        t = clip.start + clip.duration / 2.0
+    return _split_one(project, found, float(t))
 
 
 def split_at(
@@ -596,40 +780,27 @@ def split_at(
 ) -> list[str]:
     """Разрезать клип под курсором.
 
-    Если выбран clip_id — только его. Иначе режем видео и аудио под курсором.
+    Если выбран clip_id — только его. Иначе режем по одному клипу на каждой
+    дорожке выбранного типа (по умолчанию видео и аудио), пересекающему курсор.
     """
     created: list[str] = []
     if clip_id:
         found = project.find(clip_id)
         if not found:
             return []
-        track = found[0]
-        start = _track_start(project, track, clip_id) or 0.0
-        local = float(t) - start
-        if local <= 0.0 or local >= found[2].duration:
-            return []
-        try:
-            cut_source = found[2].in_point + local
-            right = _split_entity(found[2], cut_source)
-        except ValueError:
-            return []
-        project.track_clips(track).insert(found[1] + 1, right)
-        return [right.id]
-    tracks = [track] if track else ["video", "audio"]
-    for tr in tracks:
-        found_at = project.clip_at(tr, t)
-        if not found_at:
-            continue
-        index, clip, local = found_at
-        if local <= MIN_CLIP_DURATION - 1e-9 or local >= clip.duration - MIN_CLIP_DURATION + 1e-9:
-            continue
-        try:
-            cut_source = clip.in_point + local
-            right = _split_entity(clip, cut_source)
-        except ValueError:
-            continue
-        project.track_clips(tr).insert(index + 1, right)
-        created.append(right.id)
+        right_id = _split_one(project, found, float(t))
+        return [right_id] if right_id else []
+    kinds = [track] if track else ["video", "audio"]
+    for kind in kinds:
+        for _track_index, lane in project._lanes(kind):
+            for clip in list(lane):
+                if clip.start + MIN_CLIP_DURATION - 1e-9 <= t <= clip.start + clip.duration - MIN_CLIP_DURATION + 1e-9:
+                    found = project.find(clip.id)
+                    if not found:
+                        continue
+                    right_id = _split_one(project, found, float(t))
+                    if right_id:
+                        created.append(right_id)
     return created
 
 
@@ -637,8 +808,12 @@ def delete_clip(project: Project, clip_id: str) -> bool:
     found = project.find(clip_id)
     if not found:
         return False
-    track, index, _ = found
+    track, index, clip = found
     del project.track_clips(track)[index]
+    if track == "video" and clip.track == 0:
+        _reflow_track0(project, "video")
+    else:
+        _sort_by_lane(project, track)
     return True
 
 
@@ -649,7 +824,12 @@ def duplicate_clip(project: Project, clip_id: str) -> str | None:
     track, index, clip = found
     copied = copy.deepcopy(clip)
     copied.id = new_id()
+    copied.start = clip.start + clip.duration
     project.track_clips(track).insert(index + 1, copied)
+    if track == "video" and clip.track == 0:
+        _reflow_track0(project, "video")
+    else:
+        _sort_by_lane(project, track)
     return copied.id
 
 
@@ -657,15 +837,19 @@ def can_join_with_previous(project: Project, clip_id: str) -> bool:
     found = project.find(clip_id)
     if not found:
         return False
-    track, index, clip = found
-    if index == 0:
+    track, _index, clip = found
+    lane = _lane_clips(project, track, clip.track)
+    pos = next((i for i, c in enumerate(lane) if c.id == clip.id), -1)
+    if pos <= 0:
         return False
-    prev = project.track_clips(track)[index - 1]
-    if type(prev) is not type(clip):
+    prev = lane[pos - 1]
+    if type(prev) is not type(clip) or prev.track != clip.track:
         return False
     if Path(prev.path) != Path(clip.path):
         return False
     if abs(prev.out_point - clip.in_point) > 0.05:
+        return False
+    if abs((prev.start + prev.duration) - clip.start) > 0.05:
         return False
     if isinstance(prev, AudioClip) and prev.kind != clip.kind:
         return False
@@ -677,9 +861,10 @@ def join_with_previous(project: Project, clip_id: str) -> bool:
     found = project.find(clip_id)
     if not found or not can_join_with_previous(project, clip_id):
         return False
-    track, index, clip = found
-    clips = project.track_clips(track)
-    prev = clips[index - 1]
+    track, _index, clip = found
+    lane = _lane_clips(project, track, clip.track)
+    pos = next(i for i, c in enumerate(lane) if c.id == clip.id)
+    prev = lane[pos - 1]
     prev.out_point = clip.out_point
     if isinstance(prev, AudioClip) and isinstance(clip, AudioClip):
         prev.captions_enabled = bool(prev.captions_enabled or clip.captions_enabled)
@@ -690,20 +875,33 @@ def join_with_previous(project: Project, clip_id: str) -> bool:
                 prev.captions.append(copy.deepcopy(cap))
                 seen.add(key)
         prev.captions.sort(key=lambda c: (c.start, c.end))
-    del clips[index]
+    project.track_clips(track).remove(clip)
+    if track == "video" and clip.track == 0:
+        _reflow_track0(project, "video")
+    else:
+        _sort_by_lane(project, track)
     return True
 
 
 def reorder_clip(project: Project, clip_id: str, direction: int) -> bool:
+    """Переставить клип на дорожке V1/A1 (для наложений порядок задаёт время старта)."""
     found = project.find(clip_id)
     if not found:
         return False
-    track, index, _ = found
-    clips = project.track_clips(track)
-    target = index + (-1 if direction < 0 else 1)
-    if target < 0 or target >= len(clips):
+    track, _index, clip = found
+    if clip.track != 0:
         return False
-    clips[index], clips[target] = clips[target], clips[index]
+    lane = _lane_clips(project, track, clip.track)
+    pos = next((i for i, c in enumerate(lane) if c.id == clip.id), -1)
+    target = pos + (-1 if direction < 0 else 1)
+    if pos < 0 or target < 0 or target >= len(lane):
+        return False
+    cursor = min(c.start for c in lane)
+    lane[pos], lane[target] = lane[target], lane[pos]
+    for item in lane:
+        item.start = cursor
+        cursor += item.duration
+    _sort_by_lane(project, track)
     return True
 
 
@@ -722,13 +920,7 @@ def apply_ai_cuts(
     ranges: Iterable[tuple[float, float] | dict[str, Any]],
     mode: str = "replace",
 ) -> list[str]:
-    """Применить выбранные ИИ моменты к выбранному видеоклипу.
-
-    ranges — пары (начало, конец) в координатах исходного файла. Соседние
-    пересекающиеся диапазоны обрезаются по границам клипа. mode:
-    replace — заменить выбранный клип лучшими фрагментами;
-    after — вставить фрагменты сразу после выбранного клипа.
-    """
+    """Применить выбранные ИИ моменты к выбранному видеоклипу."""
     found = project.find(clip_id)
     if not found or found[0] != "video":
         raise ValueError("Выберите видеоклип для ИИ-нарезки.")
@@ -753,16 +945,31 @@ def apply_ai_cuts(
         else:
             merged.append([start, end])
     created: list[VideoClip] = []
+    cursor = clip.start + clip.duration if mode == "after" else clip.start
     for n, (start, end) in enumerate(merged, 1):
-        created.append(VideoClip(
+        new_clip = VideoClip(
             path=clip.path,
             title=f"{clip.title} · ИИ {n}",
             source_duration=clip.source_duration,
             in_point=start,
             out_point=end,
-        ))
-    if mode == "after":
-        project.video_clips[index + 1:index + 1] = created
+            mute_source_audio=clip.mute_source_audio,
+            track=clip.track,
+            start=cursor,
+            scale=clip.scale,
+            x=clip.x,
+            y=clip.y,
+        )
+        created.append(new_clip)
+        cursor += new_clip.duration
+    clips = project.video_clips
+    position = clips.index(clip)
+    if mode == "replace":
+        clips[position:position + 1] = created
     else:
-        project.video_clips[index:index + 1] = created
+        clips[position + 1:position + 1] = created
+    if clip.track == 0:
+        _reflow_track0(project, "video")
+    else:
+        _sort_by_lane(project, "video")
     return [c.id for c in created]

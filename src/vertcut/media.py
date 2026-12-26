@@ -40,6 +40,8 @@ __all__ = [
     "render_project_frame",
     "waveform_peaks",
     "export_project",
+    "extract_audio_track",
+    "generate_silence_wav",
 ]
 
 DEFAULT_WIDTH = 1080
@@ -591,6 +593,12 @@ def export_project(
     output_path: str | os.PathLike[str],
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    preset: str = "medium",
+    crf: int = 20,
+    audio_bitrate: str = "192k",
+    with_subtitles: bool = True,
+    keyframe_interval: int | None = None,
 ) -> Path:
     """Собрать фильм проекта в MP4 (H.264 + AAC) и вернуть путь к результату.
 
@@ -610,8 +618,10 @@ def export_project(
     только после успешного завершения (пишется во временный .mp4 рядом и
     атомарно переименовывается).
 
-    Таймлайн: видеоклипы идут последовательно и склеиваются вместе со своим
-    звуком; аудиоклипы идут последовательно с нуля и накладываются поверх
+    Таймлайн: видео V1 идёт последовательно и склеивается вместе со своим
+    звуком; клипы V2+ накладываются поверх с заданным размером, положением и
+    временем старта; аудиоклипы идут параллельно на дорожках со своим start и
+    сводятся в общий микс
     (amix). Если аудио длиннее видео, последний кадр продлевается (tpad).
     Субтитры вжигаются (libass) только когда project.subtitles_enabled и есть
     активные captions; ASS и шрифты копируются во временную папку, ffmpeg
@@ -626,6 +636,9 @@ def export_project(
     if cancel is not None and cancel.is_set():
         raise ExportCancelled()
 
+    sync_layout = getattr(project, "_sync_layout", None)
+    if callable(sync_layout):
+        sync_layout()
     video_clips = list(getattr(project, "video_clips", []) or [])
     audio_clips = list(getattr(project, "audio_clips", []) or [])
     if not video_clips and not audio_clips:
@@ -666,9 +679,9 @@ def export_project(
             raise RuntimeError(f"В файле «{src.name}» нет аудиодорожки — его нельзя использовать как аудио.")
         audio_sources.append((clip, src, info, audio_pos))
 
-    # Субтитры: только если глобально включены и реально есть активные фразы.
+    # Субтитры: только если глобально включены, разрешены и реально есть активные фразы.
     captions: list[Any] = []
-    if getattr(project, "subtitles_enabled", False):
+    if with_subtitles and getattr(project, "subtitles_enabled", False):
         try:
             captions = list(project.timeline_captions())
         except Exception:
@@ -727,79 +740,130 @@ def export_project(
                 ]
 
             # ---------------- фильтры ----------------
+            # Видео: V1 (track=0) склеивается последовательно и служит фоном;
+            # V2+ (track>=1) накладываются поверх со своими размером/позицией/временем.
+            # Аудио: каждая звуковая дорожка и звук каждого видео сдвигаются на свой
+            # start и микшируются параллельно (amix), а не склеиваются в одну ленту.
             filters: list[str] = []
             video_count = len(video_sources)
-            for index, (_clip, _src, _info, video_pos, audio_pos) in enumerate(video_sources):
-                duration = max(0.01, _to_float(getattr(_clip, "duration", 0.0)))
-                filters.append(
-                    f"[{index}:v:{video_pos}]setpts=PTS-STARTPTS,fps={fps_text},"
-                    f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-                    f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,setsar=1,"
-                    f"format=yuv420p,tpad=stop_mode=clone:stop=-1,"
-                    f"trim=duration={duration:.6f},setpts=PTS-STARTPTS[v{index}]"
+            base_video_indices: list[int] = []
+            overlay_video_indices: list[int] = []
+            audio_labels: list[str] = []
+
+            def audio_chain(source: str, duration: float, start: float, out_label: str) -> str:
+                ms = int(round(max(0.0, float(start)) * 1000.0))
+                chain = [
+                    f"{source}asetpts=PTS-STARTPTS,{_AUDIO_FORMAT}",
+                    f"apad=whole_dur={duration:.6f},atrim=duration={duration:.6f},asetpts=PTS-STARTPTS",
+                ]
+                if ms > 0:
+                    chain.append(f"adelay={ms}:all=1")
+                chain.append(
+                    f"apad=whole_dur={total:.6f},atrim=duration={total:.6f},asetpts=PTS-STARTPTS[{out_label}]"
                 )
-                if audio_pos is not None:
+                return ",".join(chain)
+
+            for index, (clip, _src, _info, video_pos, audio_pos) in enumerate(video_sources):
+                duration = max(0.01, _to_float(getattr(clip, "duration", 0.0)))
+                clip_track = max(0, int(_to_float(getattr(clip, "track", 0))))
+                if clip_track == 0:
+                    base_video_indices.append(index)
                     filters.append(
-                        f"[{index}:a:{audio_pos}]asetpts=PTS-STARTPTS,{_AUDIO_FORMAT},"
-                        f"apad=whole_dur={duration:.6f},atrim=duration={duration:.6f},"
-                        f"asetpts=PTS-STARTPTS[a{index}]"
+                        f"[{index}:v:{video_pos}]setpts=PTS-STARTPTS,fps={fps_text},"
+                        f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+                        f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,setsar=1,"
+                        f"format=yuv420p,tpad=stop_mode=clone:stop=-1,"
+                        f"trim=duration={duration:.6f},setpts=PTS-STARTPTS[v{index}]"
                     )
                 else:
+                    overlay_video_indices.append(index)
+                    factor = min(3.0, max(0.05, _to_float(getattr(clip, "scale", 1.0))))
+                    overlay_w = max(2, int(round(width * factor / 2.0)) * 2)
                     filters.append(
-                        f"anullsrc=channel_layout=stereo:sample_rate={AUDIO_RATE},"
-                        f"atrim=duration={duration:.6f},asetpts=PTS-STARTPTS,"
-                        f"{_AUDIO_FORMAT}[a{index}]"
+                        f"[{index}:v:{video_pos}]setpts=PTS-STARTPTS,fps={fps_text},"
+                        f"scale={overlay_w}:-2:flags=lanczos,setsar=1,format=yuv420p,"
+                        f"trim=duration={duration:.6f},setpts=PTS-STARTPTS[v{index}]"
                     )
+                if audio_pos is not None and not bool(getattr(clip, "mute_source_audio", False)):
+                    label = f"va{index}"
+                    filters.append(audio_chain(
+                        f"[{index}:a:{audio_pos}]", duration,
+                        max(0.0, _to_float(getattr(clip, "start", 0.0))), label,
+                    ))
+                    audio_labels.append(label)
 
-            if video_count:
-                concat_inputs = "".join(f"[v{i}][a{i}]" for i in range(video_count))
+            if base_video_indices:
+                if len(base_video_indices) == 1:
+                    filters.append(f"[v{base_video_indices[0]}]null[vbase]")
+                else:
+                    base_inputs = "".join(f"[v{i}]" for i in base_video_indices)
+                    filters.append(
+                        f"{base_inputs}concat=n={len(base_video_indices)}:v=1:a=0[vbase]"
+                    )
                 filters.append(
-                    f"{concat_inputs}concat=n={video_count}:v=1:a=1[vcat][acat]"
-                )
-                filters.append(
-                    "[vcat]tpad=stop_mode=clone:stop=-1,"
+                    "[vbase]tpad=stop_mode=clone:stop=-1,"
                     f"trim=duration={total:.6f},setpts=PTS-STARTPTS,fps={fps_text},"
-                    "format=yuv420p,setsar=1[vc]"
-                )
-                filters.append(
-                    f"[acat]apad=whole_dur={total:.6f},atrim=duration={total:.6f},"
-                    "asetpts=PTS-STARTPTS[abase]"
+                    "format=yuv420p,setsar=1[vc0]"
                 )
             else:
-                # Видео нет — чёрный холст на всю длительность таймлайна.
+                # Основного видео нет — чёрный холст на всю длительность таймлайна.
                 filters.append(
                     f"color=c=black:s={width}x{height}:r={fps_text}:d={total:.6f},"
-                    f"trim=duration={total:.6f},setsar=1,format=yuv420p[vc]"
+                    f"trim=duration={total:.6f},setsar=1,format=yuv420p[vc0]"
                 )
+            vc_label = "vc0"
+            overlays_sorted = sorted(
+                overlay_video_indices,
+                key=lambda i: (
+                    int(_to_float(getattr(video_sources[i][0], "track", 0))),
+                    _to_float(getattr(video_sources[i][0], "start", 0.0)),
+                    i,
+                ),
+            )
+            for index in overlays_sorted:
+                clip = video_sources[index][0]
+                start_at = max(0.0, _to_float(getattr(clip, "start", 0.0)))
+                xn = min(1.0, max(0.0, _to_float(getattr(clip, "x", 0.5))))
+                yn = min(1.0, max(0.0, _to_float(getattr(clip, "y", 0.5))))
+                filters.append(f"[v{index}]setpts=PTS-STARTPTS+{start_at:.6f}/TB[ov{index}]")
+                next_label = f"vc_{index}"
+                filters.append(
+                    f"[{vc_label}][ov{index}]overlay=x='{xn:.6f}*W-w/2':y='{yn:.6f}*H-h/2':"
+                    f"eof_action=pass:shortest=0[{next_label}]"
+                )
+                vc_label = next_label
+
+            for offset, (clip, _src, _info, audio_pos) in enumerate(audio_sources):
+                index = video_count + offset
+                label = f"ua{offset}"
+                filters.append(audio_chain(
+                    f"[{index}:a:{audio_pos}]",
+                    max(0.01, _to_float(getattr(clip, "duration", 0.0))),
+                    max(0.0, _to_float(getattr(clip, "start", 0.0))),
+                    label,
+                ))
+                audio_labels.append(label)
+
+            audio_count = len(audio_labels)
+            if audio_count == 0:
                 filters.append(
                     f"anullsrc=channel_layout=stereo:sample_rate={AUDIO_RATE},"
-                    f"atrim=duration={total:.6f},asetpts=PTS-STARTPTS,{_AUDIO_FORMAT}[abase]"
+                    f"atrim=duration={total:.6f},asetpts=PTS-STARTPTS,{_AUDIO_FORMAT}[aout]"
                 )
-
-            audio_count = len(audio_sources)
-            for offset, (_clip, _src, _info, audio_pos) in enumerate(audio_sources):
-                index = video_count + offset
-                duration = max(0.01, _to_float(getattr(_clip, "duration", 0.0)))
+            elif audio_count == 1:
+                label = audio_labels[0]
+                filters.append(f"[{label}]anull[aout]")
+            else:
+                joined = "".join(f"[{label}]" for label in audio_labels)
                 filters.append(
-                    f"[{index}:a:{audio_pos}]asetpts=PTS-STARTPTS,{_AUDIO_FORMAT},"
-                    f"apad=whole_dur={duration:.6f},atrim=duration={duration:.6f},"
-                    f"asetpts=PTS-STARTPTS[ua{offset}]"
-                )
-
-            if audio_count:
-                voice_inputs = "".join(f"[ua{i}]" for i in range(audio_count))
-                filters.append(f"{voice_inputs}concat=n={audio_count}:v=0:a=1[vox]")
-                filters.append(
-                    "[abase][vox]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
+                    f"{joined}amix=inputs={audio_count}:duration=longest:dropout_transition=0:normalize=0,"
                     f"atrim=duration={total:.6f},asetpts=PTS-STARTPTS[aout]"
                 )
-            else:
-                filters.append("[abase]anull[aout]")
 
             if subtitles_filter:
-                filters.append(f"[vc]{subtitles_filter},format=yuv420p[vout]")
+                filters.append(f"[{vc_label}]{subtitles_filter},format=yuv420p[vout]")
             else:
-                filters.append("[vc]null[vout]")
+                filters.append(f"[{vc_label}]null[vout]")
 
             filter_graph = ";".join(filters)
 
@@ -817,8 +881,9 @@ def export_project(
                 *input_args,
                 "-filter_complex", filter_graph,
                 "-map", "[vout]", "-map", "[aout]",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ar", str(AUDIO_RATE), "-ac", "2",
+                "-c:v", "libx264", "-preset", str(preset), "-crf", str(int(crf)), "-pix_fmt", "yuv420p",
+                *(["-g", str(int(keyframe_interval))] if keyframe_interval else []),
+                "-c:a", "aac", "-b:a", str(audio_bitrate), "-ar", str(AUDIO_RATE), "-ac", "2",
                 "-movflags", "+faststart",
                 "-t", f"{total:.6f}",
                 "-progress", "pipe:1", "-stats_period", "0.25", "-nostats",
@@ -936,5 +1001,120 @@ def export_project(
             os.replace(tmp_output, output)
             tmp_output = None
             return output
+    finally:
+        _unlink_quiet(tmp_output)
+
+
+def extract_audio_track(
+    video_path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
+    *,
+    start: float = 0.0,
+    end: float | None = None,
+    sample_rate: int = AUDIO_RATE,
+    channels: int = 2,
+) -> Path:
+    """Извлечь звук видео в WAV (PCM 16 бит) за интервал [start; end] исходника.
+
+    Если end не задан — до конца файла. Возвращает абсолютный путь к WAV.
+    При отсутствии звуковой дорожки выбрасывает понятный RuntimeError.
+    """
+    src = Path(video_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Не найден исходный видеофайл: {src}")
+    info, _video_pos, audio_pos = _probe_details(src)
+    if audio_pos is None or not info.has_audio:
+        raise RuntimeError(f"В файле «{src.name}» нет звуковой дорожки.")
+    try:
+        start_f = max(0.0, float(start))
+    except (TypeError, ValueError):
+        start_f = 0.0
+    source_duration = float(info.duration or 0.0)
+    if end is None:
+        end_f = source_duration
+    else:
+        try:
+            end_f = float(end)
+        except (TypeError, ValueError):
+            end_f = source_duration
+    if source_duration > 0:
+        end_f = min(end_f, source_duration)
+    if end_f - start_f <= 0.01:
+        raise RuntimeError("Выбранный интервал слишком короткий для извлечения звука.")
+    duration = end_f - start_f
+    output = Path(output_path).expanduser()
+    if not output.is_absolute():
+        output = Path.cwd() / output
+    output = output.resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{output.stem}.part-", suffix=".wav", dir=str(output.parent))
+    os.close(fd)
+    tmp_output = Path(tmp_name)
+    try:
+        exe = find_tool("ffmpeg")
+        cmd = [
+            str(exe), "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+            "-ss", f"{start_f:.6f}", "-t", f"{duration:.6f}", "-i", str(src),
+            "-vn", "-map", f"0:a:{audio_pos}", "-ac", str(max(1, int(channels))),
+            "-ar", str(max(8000, int(sample_rate))), "-c:a", "pcm_s16le",
+            "-f", "wav", str(tmp_output),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                timeout=300, **_no_window_kwargs(),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"Не удалось запустить извлечение звука: {exc}") from exc
+        if proc.returncode != 0:
+            tail = _tail((proc.stderr or b"").decode("utf-8", errors="replace"))
+            raise RuntimeError(f"Не удалось извлечь звук из видео:\n{tail or 'ffmpeg завершился с ошибкой'}")
+        if not tmp_output.exists() or tmp_output.stat().st_size <= 44:
+            raise RuntimeError("Извлечение звука не дало результата: файл пуст.")
+        os.replace(tmp_output, output)
+        return output
+    finally:
+        _unlink_quiet(tmp_output)
+
+
+def generate_silence_wav(
+    duration: float,
+    output_path: str | os.PathLike[str],
+    *,
+    sample_rate: int = AUDIO_RATE,
+    channels: int = 2,
+) -> Path:
+    """Создать WAV из тишины заданной длительности (для выравнивания аудиоклипов)."""
+    try:
+        seconds = float(duration)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Некорректная длительность тишины.") from exc
+    if seconds <= 0.005:
+        raise ValueError("Длительность тишины должна быть больше нуля.")
+    output = Path(output_path).expanduser()
+    if not output.is_absolute():
+        output = Path.cwd() / output
+    output = output.resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{output.stem}.part-", suffix=".wav", dir=str(output.parent))
+    os.close(fd)
+    tmp_output = Path(tmp_name)
+    try:
+        layout = "stereo" if int(channels) >= 2 else "mono"
+        cmd = [
+            str(find_tool("ffmpeg")), "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", f"anullsrc=channel_layout={layout}:sample_rate={int(sample_rate)}",
+            "-t", f"{seconds:.6f}", "-c:a", "pcm_s16le", "-ar", str(int(sample_rate)),
+            "-ac", str(max(1, int(channels))), "-f", "wav", str(tmp_output),
+        ]
+        proc = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=120, **_no_window_kwargs(),
+        )
+        if proc.returncode != 0 or not tmp_output.exists() or tmp_output.stat().st_size <= 44:
+            tail = _tail((proc.stderr or b"").decode("utf-8", errors="replace"))
+            raise RuntimeError(f"Не удалось создать тишину для аудиоряда:\n{tail.strip() or 'ffmpeg завершился с ошибкой'}")
+        os.replace(tmp_output, output)
+        return output
     finally:
         _unlink_quiet(tmp_output)

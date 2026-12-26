@@ -264,6 +264,29 @@ def test_style_limits_and_serialization():
     assert st.to_dict()["position_x"] == pytest.approx(0.97)
 
 
+def test_ai_cuts_after_inserts_before_following_clips_and_preserves_overlay_fields():
+    p = Project()
+    first = add_video(p, "a.mp4", 6.0, "Первый")
+    following = add_video(p, "b.mp4", 4.0, "Следующий")
+    overlay = add_video(
+        p, "overlay.mp4", 2.0, "Поверх", track=1, start=1.0,
+        scale=0.5, x=0.7, y=0.3, mute_source_audio=True,
+    )
+    ids = apply_ai_cuts(p, first.id, [(0.0, 2.0)], mode="after")
+    assert len(ids) == 1
+    base = p.video_lanes()[0][1]
+    assert [c.id for c in base] == [first.id, ids[0], following.id]
+    assert p.start_of(ids[0]) == pytest.approx(6.0)
+    assert p.start_of(following.id) == pytest.approx(8.0)
+    assert overlay.start == pytest.approx(1.0)
+    # Нарезка наложенного клипа сохраняет его дорожку, размер и положение.
+    ids2 = apply_ai_cuts(p, overlay.id, [(0.0, 0.5), (1.0, 1.5)], mode="replace")
+    lane2 = p.video_lanes()[1][1]
+    assert [c.id for c in lane2] == ids2
+    assert all(c.track == 1 and c.scale == pytest.approx(0.5) and c.x == pytest.approx(0.7) for c in lane2)
+    assert lane2[0].start == pytest.approx(1.0) and lane2[1].start == pytest.approx(1.5)
+
+
 def test_save_load_roundtrip(tmp_path: Path):
     p, v1, v2, a1 = make_project()
     p.name = "Крутой ролик"
@@ -278,7 +301,7 @@ def test_save_load_roundtrip(tmp_path: Path):
     assert p.path == str(saved)
     raw = json.loads(saved.read_text(encoding="utf-8"))
     assert raw["format"] == "vertcut-project"
-    assert raw["version"] == 1
+    assert raw["version"] == 2
     loaded = load_project(saved)
     assert loaded.name == p.name
     assert loaded.subtitles_enabled is False

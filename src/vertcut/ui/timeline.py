@@ -1,4 +1,4 @@
-"""Двухдорожечный таймлайн VertCut: видео, аудио, волны, края-триммеры, курсор."""
+"""Многодорожечный таймлайн VertCut: видео V1+ наложения, звуковые A1+, курсор."""
 from __future__ import annotations
 
 import math
@@ -14,7 +14,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
 )
-from PySide6.QtWidgets import QMenu, QScrollBar, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QMenu, QScrollArea, QScrollBar, QSizePolicy, QVBoxLayout, QWidget
 
 from ..project import (
     MIN_CLIP_DURATION,
@@ -38,7 +38,7 @@ from ..theme import (
     rgba,
 )
 
-GUTTER = 72.0
+GUTTER = 86.0
 RULER_H = 28.0
 LANE_H = 84.0
 LANE_GAP = 12.0
@@ -46,10 +46,12 @@ TOP_PAD = 10.0
 BOTTOM_PAD = 12.0
 EDGE_HIT = 7.0
 TRACK_LABEL_H = 0.0
+MAX_TIMELINE_VIEW_H = 300
 
 
-def timeline_canvas_height() -> int:
-    return int(TOP_PAD + RULER_H + LANE_H + LANE_GAP + LANE_H + BOTTOM_PAD)
+def timeline_canvas_height(lane_count: int = 2) -> int:
+    lane_count = max(1, int(lane_count))
+    return int(TOP_PAD + RULER_H + lane_count * LANE_H + (lane_count - 1) * LANE_GAP + BOTTOM_PAD)
 
 
 class TimelineCanvas(QWidget):
@@ -61,6 +63,7 @@ class TimelineCanvas(QWidget):
     zoomRequested = Signal(float, float)  # factor, anchor_x
     scrollRangeChanged = Signal(int, int, int)  # max, page, single
     scrollValueRequested = Signal(int)
+    heightChanged = Signal(int)
     message = Signal(str)
 
     def __init__(self, parent=None):
@@ -84,8 +87,7 @@ class TimelineCanvas(QWidget):
         self._hover_edge = ""
         self._hover_rect: QRectF | None = None
         self.setMouseTracking(True)
-        self.setMinimumHeight(timeline_canvas_height())
-        self.setMaximumHeight(timeline_canvas_height())
+        self.setFixedHeight(timeline_canvas_height())
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setToolTip("Тяните края клипа для обрезки • клик по линейке — переместить курсор • Ctrl+колесо — масштаб")
         self._last_trim_tip = ""
@@ -97,6 +99,7 @@ class TimelineCanvas(QWidget):
         self._mode = ""
         self.offset = 0.0
         self.playhead = 0.0
+        self._update_canvas_height()
         self._notify_scroll_range()
         self.update()
 
@@ -110,6 +113,7 @@ class TimelineCanvas(QWidget):
             self.update()
 
     def refresh(self) -> None:
+        self._update_canvas_height()
         self._notify_scroll_range()
         self.update()
 
@@ -180,24 +184,60 @@ class TimelineCanvas(QWidget):
     def x_to_time(self, x: float) -> float:
         return max(0.0, (x - GUTTER + self.offset) / self.px_per_sec)
 
-    def lane_y(self, track: str) -> float:
-        return TOP_PAD + RULER_H if track == "video" else TOP_PAD + RULER_H + LANE_H + LANE_GAP
+    def _lanes(self) -> list[dict[str, Any]]:
+        """Видимые дорожки сверху вниз: V1, наложения V2+, затем A1, A2…"""
+        if not self.project:
+            return [
+                {"kind": "video", "track_index": 0, "clips": [], "title": "ВИДЕО", "sub": "V1", "color": "#7B97FF"},
+                {"kind": "audio", "track_index": 0, "clips": [], "title": "АУДИО", "sub": "A1", "color": "#FF8DB7"},
+            ]
+        lanes: list[dict[str, Any]] = []
+        for index, clips in self.project.video_lanes():
+            base = index == 0
+            lanes.append({
+                "kind": "video", "track_index": index, "clips": clips,
+                "title": "ВИДЕО" if base else "ПОВЕРХ",
+                "sub": f"V{index + 1}",
+                "color": "#7B97FF" if base else "#9D8CFF",
+            })
+        for index, clips in self.project.audio_lanes():
+            lanes.append({
+                "kind": "audio", "track_index": index, "clips": clips,
+                "title": "АУДИО", "sub": f"A{index + 1}", "color": "#FF8DB7",
+            })
+        return lanes
 
-    def _clip_rect(self, track: str, start: float, duration: float) -> QRectF:
+    def _update_canvas_height(self) -> None:
+        height = timeline_canvas_height(len(self._lanes()))
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+            self.heightChanged.emit(height)
+
+    def lane_y(self, track: str, track_index: int = 0) -> float:
+        y = TOP_PAD + RULER_H
+        for lane in self._lanes():
+            if lane["kind"] == track and lane["track_index"] == track_index:
+                return y
+            y += LANE_H + LANE_GAP
+        return TOP_PAD + RULER_H
+
+    def _clip_rect(self, track: str, track_index: int, start: float, duration: float) -> QRectF:
         x = self.time_to_x(start)
         w = duration * self.px_per_sec
-        return QRectF(x + 1.0, self.lane_y(track) + 1.0, max(2.0, w - 2.0), LANE_H - 2.0)
+        return QRectF(x + 1.0, self.lane_y(track, track_index) + 1.0, max(2.0, w - 2.0), LANE_H - 2.0)
 
     def _clip_layout(self) -> list[dict[str, Any]]:
         if not self.project:
             return []
         result: list[dict[str, Any]] = []
-        for track in ("video", "audio"):
-            start = 0.0
-            for clip in self.project.track_clips(track):
-                rect = self._clip_rect(track, start, clip.duration)
-                result.append({"track": track, "clip": clip, "start": start, "rect": rect})
-                start += clip.duration
+        for lane in self._lanes():
+            kind, track_index = lane["kind"], lane["track_index"]
+            for clip in lane["clips"]:
+                rect = self._clip_rect(kind, track_index, clip.start, clip.duration)
+                result.append({
+                    "track": kind, "track_index": track_index, "clip": clip,
+                    "start": clip.start, "rect": rect,
+                })
         return result
 
     def _find_layout(self, clip_id: str) -> dict[str, Any] | None:
@@ -223,7 +263,7 @@ class TimelineCanvas(QWidget):
     def _hit_layout(self, x: float, y: float) -> dict[str, Any] | None:
         for item in self._clip_layout():
             rect: QRectF = item["rect"]
-            if y >= self.lane_y(item["track"]) - 1 and y <= self.lane_y(item["track"]) + LANE_H + 1 and rect.contains(x, y):
+            if rect.contains(x, y):
                 return item
         return None
 
@@ -373,7 +413,13 @@ class TimelineCanvas(QWidget):
             self.zoomRequested.emit(factor, event.position().x())
             event.accept()
             return
-        # Горизонтальная прокрутка обычным колесом (как в большинстве редакторов).
+        # При нескольких дорожках обычное колесо прокручивает их по вертикали
+        # (через QScrollArea), а Shift+колесо — по горизонтали.
+        viewport = self.parentWidget()
+        if not (mods & Qt.KeyboardModifier.ShiftModifier) and viewport is not None and self.height() > viewport.height() + 1:
+            event.ignore()
+            return
+        # Горизонтальная прокрутка колесом/Shift+колесом.
         step = int(-delta / 120.0 * 90)
         if step:
             self.scrollValueRequested.emit(int(round(self.offset + step)))
@@ -432,11 +478,15 @@ class TimelineCanvas(QWidget):
             # Запоминаем предыдущий клип до склейки: join_with_previous
             # оставляет его и удаляет текущий.
             prev_id = ""
-            track_clips = project.track_clips(item["track"])
-            for i, c in enumerate(track_clips):
-                if c.id == clip.id and i > 0:
-                    prev_id = track_clips[i - 1].id
-                    break
+            lanes = project.video_lanes() if item["track"] == "video" else project.audio_lanes()
+            for track_index, lane in lanes:
+                if track_index != clip.track:
+                    continue
+                for i, c in enumerate(lane):
+                    if c.id == clip.id and i > 0:
+                        prev_id = lane[i - 1].id
+                        break
+                break
             changed = project.join_with_previous(clip.id)
             if changed:
                 self.selected_id = prev_id
@@ -465,7 +515,6 @@ class TimelineCanvas(QWidget):
 
         self._draw_ruler(painter, view_left, view_right)
         self._draw_lanes(painter, view_left, view_right)
-        self._draw_lane_labels(painter)
         self._draw_playhead(painter)
 
         # Подсказка при перетаскивании края.
@@ -484,6 +533,8 @@ class TimelineCanvas(QWidget):
             painter.drawText(QRectF(tx, ty, tw, 24), Qt.AlignmentFlag.AlignCenter, self._last_trim_tip)
 
         painter.restore()
+        # Подписи дорожек рисуются вне обрезки по левому гуттеру.
+        self._draw_lane_labels(painter)
 
     def _draw_ruler(self, painter: QPainter, left: float, right: float) -> None:
         project = self.project
@@ -542,7 +593,7 @@ class TimelineCanvas(QWidget):
             guard += 1
             x = self.time_to_x(t)
             painter.setPen(QPen(QColor(255, 255, 255, 10), 1))
-            painter.drawLine(QPointF(x, TOP_PAD + RULER_H + 1), QPointF(x, TOP_PAD + RULER_H + LANE_H + LANE_GAP + LANE_H))
+            painter.drawLine(QPointF(x, TOP_PAD + RULER_H + 1), QPointF(x, self.height() - BOTTOM_PAD))
             t += step
         painter.restore()
 
@@ -550,22 +601,27 @@ class TimelineCanvas(QWidget):
         project = self.project
         lane_left = GUTTER
         lane_w = max(1.0, right - lane_left)
-        for track, label, color in (("video", "ВИДЕО", "#6C8CFF"), ("audio", "АУДИО", "#FF8CB8")):
-            y = self.lane_y(track)
+        lanes = self._lanes()
+        for lane in lanes:
+            kind, track_index, clips = lane["kind"], lane["track_index"], lane["clips"]
+            y = self.lane_y(kind, track_index)
             lane_rect = QRectF(lane_left, y, lane_w, LANE_H)
-            if not project or not project.track_clips(track):
+            if not project or not clips:
                 painter.setPen(QPen(QColor("#2B3650"), 1, Qt.PenStyle.DashLine))
                 painter.setBrush(QColor("#121927"))
                 painter.drawRoundedRect(lane_rect.adjusted(1, 1, -1, -1), 10, 10)
-                hint_font = QFont("Segoe UI", 10)
-                hint_font.setWeight(QFont.Weight.DemiBold)
-                painter.setFont(hint_font)
-                painter.setPen(QColor(DIM))
-                hint = "Перетащите видео сюда или нажмите «Видео»" if track == "video" else "Добавьте музыку или озвучку — дорожка появится здесь"
-                # Подсказка не должна уезжать при прокрутке.
-                hint_rect = QRectF(lane_left + 14, y, lane_w - 24, LANE_H)
-                painter.drawText(hint_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, hint)
-
+                hint = ""
+                if kind == "video" and track_index == 0:
+                    hint = "Перетащите видео сюда или нажмите «+ Видео»; «Наложить видео» добавит дорожку V2"
+                elif kind == "audio" and track_index == 0:
+                    hint = "Добавьте музыку или озвучку — появится отдельная звуковая дорожка"
+                if hint:
+                    hint_font = QFont("Segoe UI", 10)
+                    hint_font.setWeight(QFont.Weight.DemiBold)
+                    painter.setFont(hint_font)
+                    painter.setPen(QColor(DIM))
+                    hint_rect = QRectF(lane_left + 14, y, lane_w - 24, LANE_H)
+                    painter.drawText(hint_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, hint)
         # Клипы.
         for item in self._clip_layout():
             rect: QRectF = item["rect"]
@@ -576,28 +632,30 @@ class TimelineCanvas(QWidget):
         painter.fillRect(QRectF(0, TOP_PAD, GUTTER - 2, self.height() - TOP_PAD), QColor(PANEL_ALT))
 
     def _draw_lane_labels(self, painter: QPainter) -> None:
-        for track, title, color, sub in (
-            ("video", "ВИДЕО", "#7B97FF", "V1"),
-            ("audio", "АУДИО", "#FF8DB7", "A1"),
-        ):
-            y = self.lane_y(track)
+        for lane in self._lanes():
+            kind, track_index, clips = lane["kind"], lane["track_index"], lane["clips"]
+            title, color, sub = lane["title"], lane["color"], lane["sub"]
+            y = self.lane_y(kind, track_index)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(color))
             painter.drawRoundedRect(QRectF(13, y + 13, 4, 22), 2, 2)
-            title_font = QFont("Segoe UI", 9)
+            title_font = QFont("Segoe UI", 8)
             title_font.setWeight(QFont.Weight.Bold)
-            title_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.7)
+            title_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.5)
             painter.setFont(title_font)
             painter.setPen(QColor(TEXT))
-            painter.drawText(QRectF(24, y + 9, 46, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
+            painter.drawText(QRectF(24, y + 9, 58, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
             sub_font = QFont("Segoe UI", 8)
             painter.setFont(sub_font)
             painter.setPen(QColor(DIM))
-            painter.drawText(QRectF(24, y + 27, 46, 15), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sub)
+            painter.drawText(QRectF(24, y + 27, 58, 15), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sub)
             if self.project:
-                dur = self.project.video_duration if track == "video" else self.project.audio_duration
+                lane_end = max((c.start + c.duration for c in clips), default=0.0)
                 painter.setPen(QColor(MUTED))
-                painter.drawText(QRectF(24, y + 44, 46, 15), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, fmt_time(dur).split(".")[0])
+                painter.drawText(
+                    QRectF(24, y + 44, 58, 15), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fmt_time(lane_end).split(".")[0],
+                )
 
     def _draw_clip(self, painter: QPainter, item: dict[str, Any]) -> None:
         track = item["track"]
@@ -837,15 +895,28 @@ class TimelinePanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
         self.canvas = TimelineCanvas(self)
+        self.vscroll = QScrollArea(self)
+        self.vscroll.setWidgetResizable(True)
+        self.vscroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.vscroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.vscroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.vscroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.vscroll.setWidget(self.canvas)
         self.scrollbar = QScrollBar(Qt.Orientation.Horizontal, self)
         self.scrollbar.setFixedHeight(10)
-        layout.addWidget(self.canvas)
+        layout.addWidget(self.vscroll)
         layout.addWidget(self.scrollbar)
-        self.setFixedHeight(timeline_canvas_height() + 12)
+        self._on_canvas_height_changed(self.canvas.height())
+        self.canvas.heightChanged.connect(self._on_canvas_height_changed)
         self.scrollbar.valueChanged.connect(self.canvas.apply_scroll)
         self.canvas.scrollValueRequested.connect(self._set_scroll_value)
         self.canvas.scrollRangeChanged.connect(self._on_scroll_range)
         self.canvas.zoomRequested.connect(self._on_zoom_requested)
+
+    def _on_canvas_height_changed(self, height: int) -> None:
+        view_height = min(int(height), MAX_TIMELINE_VIEW_H)
+        self.vscroll.setFixedHeight(view_height)
+        self.setFixedHeight(view_height + 12)
 
     def _set_scroll_value(self, value: int) -> None:
         self.scrollbar.setValue(max(self.scrollbar.minimum(), min(self.scrollbar.maximum(), value)))

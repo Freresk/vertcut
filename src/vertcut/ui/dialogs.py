@@ -894,3 +894,93 @@ class UpdateDialog(QDialog):
         buttons.addWidget(later_btn)
         buttons.addWidget(now_btn)
         layout.addLayout(buttons)
+
+
+class ExtractAudioDialog(QDialog):
+    """Параметры извлечения звука из выбранного видеофрагмента."""
+
+    def __init__(self, clip_title: str, video_start: float, audio_duration: float, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Извлечь звук из видео")
+        self.setModal(True)
+        self.setMinimumWidth(540)
+        self.clip_title = clip_title
+        self.video_start = max(0.0, float(video_start))
+        self.audio_duration = max(0.0, float(audio_duration))
+        self.can_align = True  # звук всегда встаёт на отдельную дорожку синхронно с видео
+        self.result_data: dict | None = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 22)
+        layout.setSpacing(11)
+        layout.addWidget(_title("Извлечь звук из видео"))
+        layout.addWidget(_subtitle(
+            f"Видео: {clip_title}. Звук будет извлечён из выбранного фрагмента с учётом обрезки "
+            "в WAV 48 кГц, stereo (PCM 16 бит)."
+        ))
+
+        card = QFrame()
+        card.setObjectName("card")
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(14, 11, 14, 12)
+        cv.setSpacing(8)
+        self.add_radio = QRadioButton("Добавить в аудиоряд как озвучку")
+        self.add_radio.setChecked(True)
+        self.save_radio = QRadioButton("Сохранить только в WAV-файл…")
+        self.group = QButtonGroup(self)
+        self.group.addButton(self.add_radio)
+        self.group.addButton(self.save_radio)
+        cv.addWidget(self.add_radio)
+        self.placement_label = QLabel("")
+        self.placement_label.setWordWrap(True)
+        self.placement_label.setStyleSheet("color:#8997B0; font-size:11px; margin-left: 24px;")
+        cv.addWidget(self.placement_label)
+        cv.addWidget(self.save_radio)
+        self.save_hint = QLabel("Файл WAV будет сохранён туда, куда вы укажете. Проект и звук исходного видео не изменятся.")
+        self.save_hint.setWordWrap(True)
+        self.save_hint.setStyleSheet("color:#8997B0; font-size:11px; margin-left: 24px;")
+        cv.addWidget(self.save_hint)
+        self.mute_check = QCheckBox("Отключить звук исходного видео (чтобы не было дубля)")
+        self.mute_check.setChecked(True)
+        self.mute_check.setEnabled(True)
+        cv.addWidget(self.mute_check)
+        layout.addWidget(card)
+
+        self._add_text = (
+            f"Звук встанет на новую отдельную звуковую дорожку и совпадёт с видео "
+            f"на таймлайне (начало {video_start:.2f} с). Остальные звуки продолжат играть параллельно."
+        )
+        self.save_radio.toggled.connect(self._update_state)
+        self.add_radio.toggled.connect(self._update_state)
+        self._update_state()
+        layout.addWidget(_hline())
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel_btn = _button("Отмена", "ghost")
+        extract_btn = _button("Извлечь звук", "primary")
+        cancel_btn.clicked.connect(self.reject)
+        extract_btn.clicked.connect(self._accept)
+        buttons.addWidget(cancel_btn)
+        buttons.addWidget(extract_btn)
+        layout.addLayout(buttons)
+
+    def _update_state(self) -> None:
+        add = self.add_radio.isChecked()
+        self.placement_label.setText(self._add_text)
+        self.placement_label.setVisible(add)
+        self.save_hint.setVisible(not add)
+        self.mute_check.setVisible(add)
+        self.mute_check.setEnabled(add and self.can_align)
+        if not add:
+            self.mute_check.setChecked(False)
+        elif self.can_align:
+            self.mute_check.setChecked(True)
+
+    def _accept(self) -> None:
+        add = self.add_radio.isChecked()
+        self.result_data = {
+            "mode": "add" if add else "save",
+            "mute": bool(add and self.can_align and self.mute_check.isChecked()),
+        }
+        self.accept()

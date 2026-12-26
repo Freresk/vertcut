@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import traceback
+import uuid
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QStandardPaths, QTimer, Qt, QUrl
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -68,6 +70,7 @@ from .controls import PlayButton
 from .dialogs import (
     AIConfirmDialog,
     AICutDialog,
+    ExtractAudioDialog,
     RecordDialog,
     SettingsDialog,
     SubtitleStyleDialog,
@@ -111,6 +114,18 @@ def _safe_filename(name: str) -> str:
     return cleaned or "vertcut"
 
 
+def _plural_tracks(count: int) -> str:
+    n = abs(int(count)) % 100
+    if 11 <= n <= 14:
+        return "дорожек"
+    n %= 10
+    if n == 1:
+        return "дорожка"
+    if 2 <= n <= 4:
+        return "дорожки"
+    return "дорожек"
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -124,10 +139,9 @@ class MainWindow(QMainWindow):
         self._pending_snapshot: str | None = None
         self._syncing_inspector = False
         self._playing = False
-        self._play_started_wall = 0.0
-        self._play_started_pos = 0.0
-        self._last_frame_request = 0.0
         self._latest_frame_gen = -1
+        self._latest_proxy_frame_gen = -1
+        self._still_source = ""
         self._video_transcripts: dict[tuple, list[Caption]] = {}
         self._waveform_workers: list[TaskThread] = []
         self._waveforms_requested: set[str] = set()
@@ -136,14 +150,20 @@ class MainWindow(QMainWindow):
         self._auto_update_worker: TaskThread | None = None
         self._preview_player = None
         self._preview_audio_output = None
-        self._preview_audio_snapshot = ""
-        self._preview_audio_ready_snapshot = ""
-        self._preview_audio_failed_snapshot = ""
-        self._preview_audio_path = ""
-        self._preview_audio_workers: list[TaskThread] = []
+        self._proxy_video_sink = None
+        self._proxy_ready_fp = ""
+        self._proxy_ready_path = ""
+        self._proxy_loaded_fp = ""
+        self._proxy_loading_fp = ""
+        self._proxy_failed_fp = ""
+        self._proxy_building_fp = ""
+        self._proxy_pending: tuple[str, Project] | None = None
+        self._proxy_worker: TaskThread | None = None
+        self._proxy_cancel_event = None
+        self._proxy_generation = 0
+        self._proxy_stale_paths: list[str] = []
+        self._player_seek_skip_until = 0.0
         self._background_threads: set[TaskThread] = set()
-        self._preview_audio_counter = 0
-        self._preview_audio_loading = False
         self._last_export_path = ""
         self._shortcuts: list[QShortcut] = []
 
@@ -160,14 +180,16 @@ class MainWindow(QMainWindow):
         self._bind_shortcuts()
 
         self._play_timer = QTimer(self)
-        self._play_timer.setInterval(33)
+        self._play_timer.setInterval(30)
         self._play_timer.timeout.connect(self._on_play_tick)
         self._frame_loader = FrameLoader(self)
         self._frame_loader.loaded.connect(self._on_frame_loaded)
-        self._preview_audio_prepare_timer = QTimer(self)
-        self._preview_audio_prepare_timer.setSingleShot(True)
-        self._preview_audio_prepare_timer.setInterval(700)
-        self._preview_audio_prepare_timer.timeout.connect(self._prepare_preview_audio_idle)
+        self._proxy_frame_loader = FrameLoader(self)
+        self._proxy_frame_loader.loaded.connect(self._on_proxy_frame_loaded)
+        self._proxy_timer = QTimer(self)
+        self._proxy_timer.setSingleShot(True)
+        self._proxy_timer.setInterval(220)
+        self._proxy_timer.timeout.connect(self._start_proxy_build)
 
         self.statusBar().setSizeGripEnabled(False)
         self.statusBar().setStyleSheet(
@@ -304,6 +326,13 @@ class MainWindow(QMainWindow):
             "QPushButton:pressed { background:#12203F; }"
         )
         v.addWidget(self.add_video_btn)
+
+        self.overlay_video_btn = _button(
+            "Наложить видео поверх", "tool",
+            "Добавить видео на новую дорожку V2/V3… поверх основного. Размер и положение настраиваются в свойствах.",
+        )
+        self.overlay_video_btn.setFixedHeight(32)
+        v.addWidget(self.overlay_video_btn)
 
         audio_row = QHBoxLayout()
         audio_row.setSpacing(7)
@@ -514,6 +543,68 @@ class MainWindow(QMainWindow):
         v.addWidget(trim_holder)
         v.addWidget(self.video_apply_btn)
         v.addWidget(_hint("Края клипа также можно тянуть прямо на таймлайне. Обрезка не меняет исходный файл."))
+        v.addWidget(_section("Звук видео"))
+        self.video_source_audio_check = QCheckBox("Звук исходного видео")
+        self.video_source_audio_check.setToolTip(
+            "Использовать звук этого видео в превью и экспорте. Снимите галочку, чтобы отключить его "
+            "(например, после извлечения звука в отдельную озвучку)."
+        )
+        v.addWidget(self.video_source_audio_check)
+        self.extract_audio_btn = _button(
+            "Извлечь звук из видео…", "tool",
+            "Извлечь звук выбранного фрагмента в WAV: добавить в аудиоряд как озвучку или сохранить файлом",
+        )
+        v.addWidget(self.extract_audio_btn)
+        v.addWidget(_section("Наложение видео (V2+)"))
+        self.video_layer_hint = _hint(
+            "Для наложенного клипа: начало на таймлайне, размер в % от ширины кадра и центр по X/Y. "
+            "Наложения рисуются поверх V1 в порядке V2 → V3 → …"
+        )
+        v.addWidget(self.video_layer_hint)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        self.video_layer_start_spin = QDoubleSpinBox()
+        self.video_layer_start_spin.setRange(0.0, 3600.0)
+        self.video_layer_start_spin.setDecimals(2)
+        self.video_layer_start_spin.setSingleStep(0.1)
+        self.video_layer_start_spin.setSuffix(" с")
+        self.video_layer_start_spin.setToolTip("Начало наложенного видео на таймлайне")
+        self.video_scale_spin = QDoubleSpinBox()
+        self.video_scale_spin.setRange(10.0, 200.0)
+        self.video_scale_spin.setDecimals(0)
+        self.video_scale_spin.setSingleStep(5.0)
+        self.video_scale_spin.setSuffix(" %")
+        self.video_scale_spin.setToolTip("Ширина наложенного видео относительно ширины кадра (100 % — во всю ширину)")
+        self.video_pos_x_spin = QDoubleSpinBox()
+        self.video_pos_x_spin.setRange(0.0, 100.0)
+        self.video_pos_x_spin.setDecimals(0)
+        self.video_pos_x_spin.setSingleStep(1.0)
+        self.video_pos_x_spin.setSuffix(" %")
+        self.video_pos_x_spin.setToolTip("Центр наложения по горизонтали: 0 % — левый край, 100 % — правый")
+        self.video_pos_y_spin = QDoubleSpinBox()
+        self.video_pos_y_spin.setRange(0.0, 100.0)
+        self.video_pos_y_spin.setDecimals(0)
+        self.video_pos_y_spin.setSingleStep(1.0)
+        self.video_pos_y_spin.setSuffix(" %")
+        self.video_pos_y_spin.setToolTip("Центр наложения по вертикали: 0 % — верх, 100 % — низ")
+        for row_index, (caption, widget) in enumerate((
+            ("Начало", self.video_layer_start_spin),
+            ("Размер", self.video_scale_spin),
+            ("Центр X", self.video_pos_x_spin),
+            ("Центр Y", self.video_pos_y_spin),
+        )):
+            label = QLabel(caption)
+            label.setObjectName("dim")
+            grid.addWidget(label, row_index, 0)
+            grid.addWidget(widget, row_index, 1)
+        grid.setColumnStretch(1, 1)
+        v.addLayout(grid)
+        self.video_layer_apply_btn = _button(
+            "Применить наложение", "tool",
+            "Применить начало, размер и положение наложенного видео (Ctrl+Z отменит)",
+        )
+        v.addWidget(self.video_layer_apply_btn)
         sep = QFrame()
         sep.setObjectName("separator")
         sep.setFrameShape(QFrame.Shape.HLine)
@@ -566,6 +657,26 @@ class MainWindow(QMainWindow):
         self._audio_trim_holder = trim_holder
         v.addWidget(trim_holder)
         v.addWidget(self.audio_apply_btn)
+        v.addWidget(_section("Размещение на таймлайне"))
+        start_row = QHBoxLayout()
+        start_row.setSpacing(8)
+        audio_start_label = QLabel("Начало")
+        audio_start_label.setObjectName("dim")
+        start_row.addWidget(audio_start_label)
+        self.audio_start_spin = QDoubleSpinBox()
+        self.audio_start_spin.setRange(0.0, 3600.0)
+        self.audio_start_spin.setDecimals(2)
+        self.audio_start_spin.setSingleStep(0.1)
+        self.audio_start_spin.setSuffix(" с")
+        self.audio_start_spin.setToolTip(
+            "С какого момента таймлайна начинается этот аудиофрагмент. "
+            "Звуковые дорожки воспроизводятся параллельно."
+        )
+        start_row.addWidget(self.audio_start_spin, 1)
+        self.audio_start_apply_btn = _button("Применить начало", "tool")
+        v.addLayout(start_row)
+        v.addWidget(self.audio_start_apply_btn)
+        v.addWidget(_hint("Каждый новый звук добавляется на отдельную дорожку A1, A2, A3…; дорожки звучат одновременно."))
 
         sep = QFrame()
         sep.setObjectName("separator")
@@ -733,6 +844,7 @@ class MainWindow(QMainWindow):
         self.export_btn.clicked.connect(self._export_dialog)
 
         self.add_video_btn.clicked.connect(self._add_videos_dialog)
+        self.overlay_video_btn.clicked.connect(self._add_overlay_videos_dialog)
         self.add_music_btn.clicked.connect(lambda: self._add_audio_dialog("music"))
         self.add_voice_btn.clicked.connect(lambda: self._add_audio_dialog("voice"))
         self.record_btn.clicked.connect(self._record_voice)
@@ -758,6 +870,10 @@ class MainWindow(QMainWindow):
         self.audio_out_spin.valueChanged.connect(self._on_trim_spin_changed)
         self.audio_cc_check.toggled.connect(self._on_audio_cc_toggled)
         self.recognize_btn.clicked.connect(self._recognize_selected)
+        self.video_source_audio_check.toggled.connect(self._on_video_source_audio_toggled)
+        self.extract_audio_btn.clicked.connect(self._extract_audio_from_selected)
+        self.video_layer_apply_btn.clicked.connect(self._apply_video_layer)
+        self.audio_start_apply_btn.clicked.connect(self._apply_audio_start)
 
         self.v_split_btn.clicked.connect(self._split_selected)
         self.v_delete_btn.clicked.connect(self._delete_selected)
@@ -873,8 +989,8 @@ class MainWindow(QMainWindow):
         self._update_action_states()
         self._update_window_title()
         self._refresh_preview()
-        if hasattr(self, "_preview_audio_prepare_timer"):
-            self._preview_audio_prepare_timer.start()
+        if hasattr(self, "_proxy_timer"):
+            self._proxy_timer.start()
 
     def _update_durations(self) -> None:
         p = self.project
@@ -883,8 +999,14 @@ class MainWindow(QMainWindow):
         self.chip_video.setText(f'<span style="color:#8FA9FF;">ВИДЕО</span>&nbsp; {fmt_time(p.video_duration)}')
         self.chip_audio.setText(f'<span style="color:#FF96BD;">АУДИО</span>&nbsp; {fmt_time(p.audio_duration)}')
         self.chip_total.setText(f'<span style="color:{ACCENT};">ИТОГО</span>&nbsp; {fmt_time(p.duration)}')
-        self.summary_video.setText(f"Видео: {vcount} фрагм. · {fmt_time(p.video_duration)}")
-        self.summary_audio.setText(f"Аудио: {acount} фрагм. · {fmt_time(p.audio_duration)}")
+        vtracks = p.video_track_count
+        atracks = p.audio_track_count
+        self.summary_video.setText(
+            f"Видео: {vcount} фрагм. · {vtracks} {_plural_tracks(vtracks)} · {fmt_time(p.video_duration)}"
+        )
+        self.summary_audio.setText(
+            f"Аудио: {acount} фрагм. · {atracks} {_plural_tracks(atracks)} · {fmt_time(p.audio_duration)}"
+        )
         self.summary_total.setText(f"Итого: {fmt_time(p.duration)}")
         self.time_current_label.setText(fmt_time(self.current_time))
         self.time_total_label.setText(f" / {fmt_time(p.duration)}")
@@ -927,7 +1049,8 @@ class MainWindow(QMainWindow):
             track, index, clip = found
             if track == "video":
                 self.inspector_stack.setCurrentIndex(1)
-                self.video_title_label.setText(clip.title or "Видео")
+                prefix = f"V{clip.track + 1} · наложение\n" if clip.track > 0 else ""
+                self.video_title_label.setText(prefix + (clip.title or "Видео"))
                 self.video_path_label.setText(self._short_path(clip.path))
                 self.video_path_label.setToolTip(clip.path)
                 src = max(0.0, clip.source_duration)
@@ -940,6 +1063,40 @@ class MainWindow(QMainWindow):
                 self.video_in_spin.blockSignals(False)
                 self.video_out_spin.blockSignals(False)
                 self.video_duration_label.setText(fmt_time(clip.duration))
+                self.video_source_audio_check.blockSignals(True)
+                self.video_source_audio_check.setChecked(not bool(clip.mute_source_audio))
+                self.video_source_audio_check.blockSignals(False)
+                self.video_source_audio_check.setEnabled(True)
+                self.video_layer_start_spin.blockSignals(True)
+                self.video_scale_spin.blockSignals(True)
+                self.video_pos_x_spin.blockSignals(True)
+                self.video_pos_y_spin.blockSignals(True)
+                self.video_layer_start_spin.setValue(clip.start)
+                self.video_scale_spin.setValue(clip.scale * 100.0)
+                self.video_pos_x_spin.setValue(clip.x * 100.0)
+                self.video_pos_y_spin.setValue(clip.y * 100.0)
+                self.video_layer_start_spin.blockSignals(False)
+                self.video_scale_spin.blockSignals(False)
+                self.video_pos_x_spin.blockSignals(False)
+                self.video_pos_y_spin.blockSignals(False)
+                is_overlay = clip.track > 0
+                for widget in (
+                    self.video_layer_start_spin, self.video_scale_spin,
+                    self.video_pos_x_spin, self.video_pos_y_spin,
+                ):
+                    widget.setEnabled(is_overlay)
+                self.video_layer_apply_btn.setEnabled(is_overlay)
+                if is_overlay:
+                    self.video_layer_hint.setText(
+                        f"Наложение V{clip.track + 1} поверх V1. Начало {fmt_time(clip.start)}, "
+                        f"размер {clip.scale * 100:.0f} %, центр ({clip.x * 100:.0f} %, {clip.y * 100:.0f} %). "
+                        "После изменения нажмите «Применить наложение»."
+                    )
+                else:
+                    self.video_layer_hint.setText(
+                        "Основное видео V1 всегда занимает весь кадр 9:16. Чтобы наложить другое видео поверх, "
+                        "нажмите «Наложить видео поверх» слева; размер и центр настраиваются здесь для V2+."
+                    )
             else:
                 self.inspector_stack.setCurrentIndex(2)
                 self.audio_title_label.setText(clip.title or "Аудио")
@@ -956,12 +1113,15 @@ class MainWindow(QMainWindow):
                 self.audio_in_spin.blockSignals(False)
                 self.audio_out_spin.blockSignals(False)
                 self.audio_duration_label.setText(fmt_time(clip.duration))
+                self.audio_start_spin.setValue(clip.start)
+                self.audio_start_spin.setEnabled(True)
                 is_voice = clip.is_voice
                 self.audio_kind_label.setText("ОЗВУЧКА" if is_voice else "МУЗЫКА")
                 if is_voice:
                     self.audio_kind_label.setStyleSheet("background:#3A1B2D; color:#FFB4D0; border-radius:6px; padding:2px 7px; font-size:9px; font-weight:800;")
                 else:
                     self.audio_kind_label.setStyleSheet("background:#123A34; color:#8BE7D0; border-radius:6px; padding:2px 7px; font-size:9px; font-weight:800;")
+                self.audio_kind_label.setToolTip(f"Дорожка A{clip.track + 1}")
                 self.audio_cc_check.blockSignals(True)
                 self.audio_cc_check.setChecked(bool(clip.captions_enabled))
                 self.audio_cc_check.blockSignals(False)
@@ -1006,22 +1166,26 @@ class MainWindow(QMainWindow):
             self.v_split_btn.setEnabled(True)
             self.v_join_btn.setEnabled(join_ok)
             idx = found[1]
-            self.v_left_btn.setEnabled(idx > 0)
-            self.v_right_btn.setEnabled(idx < len(self.project.video_clips) - 1)
+            self.v_left_btn.setEnabled(idx > 0 and clip.track == 0)
+            self.v_right_btn.setEnabled(idx < len(self.project.video_clips) - 1 and clip.track == 0)
             self.video_apply_btn.setEnabled(self._trim_dirty("video", clip))
+            self.video_source_audio_check.setEnabled(True)
+            self.extract_audio_btn.setEnabled(True)
         elif track == "audio":
             self.a_delete_btn.setEnabled(True)
             self.a_dup_btn.setEnabled(True)
             self.a_split_btn.setEnabled(True)
             self.a_join_btn.setEnabled(join_ok)
             idx = found[1]
-            self.a_left_btn.setEnabled(idx > 0)
-            self.a_right_btn.setEnabled(idx < len(self.project.audio_clips) - 1)
+            self.a_left_btn.setEnabled(idx > 0 and clip.track == 0)
+            self.a_right_btn.setEnabled(idx < len(self.project.audio_clips) - 1 and clip.track == 0)
             self.audio_apply_btn.setEnabled(self._trim_dirty("audio", clip))
             self.audio_cc_check.setEnabled(True)
             self.recognize_btn.setEnabled(True)
         if track != "video":
             self.video_apply_btn.setEnabled(False)
+            self.video_source_audio_check.setEnabled(False)
+            self.extract_audio_btn.setEnabled(False)
         if track != "audio":
             self.audio_apply_btn.setEnabled(False)
 
@@ -1053,57 +1217,119 @@ class MainWindow(QMainWindow):
                 pass
         self._update_action_states()
 
+    def _current_proxy_fp(self) -> str:
+        from ..preview_proxy import proxy_fingerprint
+
+        return proxy_fingerprint(self.project)
+
     def _refresh_preview(self) -> None:
+        """Показать актуальный кадр: из готового прокси (быстро) или одиночный из исходника."""
         self.preview.set_project(self.project)
         self.preview.set_time(self.current_time)
         if not self.project.video_clips:
             self._latest_frame_gen = -1
+            self._latest_proxy_frame_gen = -1
+            self._still_source = ""
             self.preview.clear_frame("Добавьте видео")
             return
+        self._request_still_frame()
+
+    def _request_frame_soon(self) -> None:
+        self._request_still_frame()
+
+    def _request_still_frame(self) -> None:
+        """Запросить точный одиночный кадр в позиции курсора для паузы/перемотки."""
+        if not self.project.video_clips:
+            self._latest_frame_gen = -1
+            self._latest_proxy_frame_gen = -1
+            self._still_source = ""
+            self.preview.clear_frame("Добавьте видео")
+            return
+        if self._playing:
+            return
+        fp = self._current_proxy_fp()
         target = min(self.current_time, max(0.0, self.project.duration - 0.001))
-        gen = self._frame_loader.request(self.project, target, 360, 640)
-        self._latest_frame_gen = gen
+        if self._proxy_ready_fp == fp and self._proxy_ready_path and Path(self._proxy_ready_path).exists():
+            # Кадры готового прокси читаются через PyAV за десятки миллисекунд в отдельном
+            # пуле: долгий кадр из исходника не задерживает перемотку.
+            self._still_source = "proxy"
+            self._frame_loader.cancel_pending()
+            self._latest_proxy_frame_gen = self._proxy_frame_loader.request(
+                self.project, target, 360, 640, proxy_path=self._proxy_ready_path,
+            )
+            return
+        self._still_source = "source"
+        self._proxy_frame_loader.cancel_pending()
+        self._latest_frame_gen = self._frame_loader.request(
+            self.project, target, 360, 640,
+        )
 
     def _on_frame_loaded(self, generation: int, image) -> None:
         if generation != self._latest_frame_gen:
             return
+        if self._still_source != "source":
+            return
+        if self._playing:
+            return
+        self.preview.set_frame(image, self.current_time, loading=False)
+
+    def _on_proxy_frame_loaded(self, generation: int, image) -> None:
+        if generation != self._latest_proxy_frame_gen:
+            return
+        if self._still_source != "proxy":
+            return
+        if self._playing:
+            return
         self.preview.set_frame(image, self.current_time, loading=False)
 
     # ================================================================
-    # Курсор, выбор, воспроизведение
+    # Курсор, выбор, воспроизведение и прокси-превью
     # ================================================================
     def _on_timeline_seek(self, t: float) -> None:
         self.current_time = max(0.0, min(float(t), self.project.duration))
-        if self._playing:
-            self._play_started_wall = time.monotonic()
-            self._play_started_pos = self.current_time
         self.preview.set_time(self.current_time)
         self._update_transport_labels()
-        self._request_frame_soon()
-        self._sync_preview_audio_to_time()
-
-    def _request_frame_soon(self) -> None:
-        if not self.project.video_clips:
-            self.preview.clear_frame("Добавьте видео")
-            return
-        target = min(self.current_time, max(0.0, self.project.duration - 0.001))
-        self._latest_frame_gen = self._frame_loader.request(self.project, target, 360, 640)
+        if self._playing:
+            self._seek_proxy_player(self.current_time)
+        else:
+            self._request_still_frame()
 
     def _seek_to(self, t: float, ensure_visible: bool = True) -> None:
         self.current_time = max(0.0, min(float(t), self.project.duration))
         self.timeline.canvas.set_playhead(self.current_time, ensure_visible=ensure_visible)
-        if self._playing:
-            self._play_started_wall = time.monotonic()
-            self._play_started_pos = self.current_time
         self.preview.set_time(self.current_time)
         self._update_transport_labels()
-        self._request_frame_soon()
-        self._sync_preview_audio_to_time()
+        if self._playing:
+            self._seek_proxy_player(self.current_time)
+        else:
+            self._request_still_frame()
 
     def _on_timeline_selection(self, clip_id: str) -> None:
         self.selected_id = clip_id if clip_id and self.project.find(clip_id) else ""
         self._sync_inspector()
         self._update_action_states()
+        QTimer.singleShot(0, self._reveal_overlay_controls)
+
+    def _reveal_overlay_controls(self) -> None:
+        """При выборе наложенного видео прокрутить свойства к полям размера/положения."""
+        found = self._selected_clip()
+        if found and found[0] == "video" and found[2].track > 0:
+            self.inspector_scroll.ensureWidgetVisible(self.video_layer_apply_btn, 24, 24)
+
+    def _seek_proxy_player(self, t: float) -> None:
+        player = self._preview_player
+        if player is None:
+            return
+        fp = self._current_proxy_fp()
+        if self._proxy_loaded_fp != fp:
+            return
+        duration = self.project.duration
+        ms = int(max(0.0, min(float(t), max(0.0, duration - 0.01))) * 1000)
+        self._player_seek_skip_until = time.monotonic() + 0.35
+        try:
+            player.setPosition(ms)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _toggle_play(self) -> None:
         if self._playing:
@@ -1113,171 +1339,338 @@ class MainWindow(QMainWindow):
         if duration <= 0.05:
             self.statusBar().showMessage("Сначала добавьте видео или аудио.", 3000)
             return
+        if not self.project.video_clips:
+            self.statusBar().showMessage("Для воспроизведения добавьте видео.", 3000)
+            return
         if self.current_time >= duration - 0.03:
             self.current_time = 0.0
             self.timeline.canvas.set_playhead(0.0)
             self.preview.set_time(0.0)
-            self._request_frame_soon()
+            self._request_still_frame()
         self._playing = True
-        self._play_started_wall = time.monotonic()
-        self._play_started_pos = self.current_time
-        self._last_frame_request = 0.0
         self.play_btn.set_playing(True)
-        self._start_preview_audio()
-        self._play_timer.start()
-        self._tick_playback()
+        fp = self._current_proxy_fp()
+        if (
+            self._proxy_loaded_fp == fp and self._proxy_ready_fp == fp
+            and self._proxy_ready_path and Path(self._proxy_ready_path).exists()
+        ):
+            self._start_proxy_playback()
+            return
+        # Прокси ещё не готов: запускаем/продолжаем его сборку и начнём воспроизведение,
+        # как только он загрузится. Пользователь может нажать Play ещё раз, чтобы отменить ожидание.
+        if self._proxy_failed_fp == fp:
+            self._proxy_failed_fp = ""
+        self.statusBar().showMessage("Готовим плавное превью…", 4000)
+        self._proxy_timer.stop()
+        self._start_proxy_build()
 
-    # ---------------- звук предпросмотра ----------------
+    def _start_proxy_playback(self) -> None:
+        player = self._preview_player
+        if player is None:
+            return
+        duration = self.project.duration
+        t = min(self.current_time, max(0.0, duration - 0.02))
+        self._player_seek_skip_until = time.monotonic() + 0.4
+        try:
+            player.setPosition(max(0, int(t * 1000)))
+            player.play()
+            self._play_timer.start()
+            self.statusBar().showMessage("Воспроизведение", 1800)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            self._playing = False
+            self._play_timer.stop()
+            self.play_btn.set_playing(False)
+            self.statusBar().showMessage("Не удалось запустить воспроизведение превью.", 4000)
+
+    def _pause_playback(self) -> None:
+        if not self._playing:
+            return
+        self._playing = False
+        self._play_timer.stop()
+        self.play_btn.set_playing(False)
+        player = self._preview_player
+        fp = self._current_proxy_fp()
+        if player is not None:
+            try:
+                from PySide6.QtMultimedia import QMediaPlayer
+
+                if (
+                    self._proxy_loaded_fp == fp
+                    and player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                    and time.monotonic() >= self._player_seek_skip_until
+                ):
+                    pos = player.position()
+                    if pos is not None and pos >= 0:
+                        self.current_time = max(0.0, min(self.project.duration, pos / 1000.0))
+                player.pause()
+            except Exception:  # noqa: BLE001
+                pass
+        self.current_time = max(0.0, min(self.current_time, self.project.duration))
+        self.timeline.canvas.set_playhead(self.current_time)
+        self.preview.set_time(self.current_time)
+        self._update_transport_labels()
+        self._request_still_frame()
+
+    def _finish_playback_at_end(self) -> None:
+        self._playing = False
+        self._play_timer.stop()
+        self.play_btn.set_playing(False)
+        self.current_time = self.project.duration
+        self.timeline.canvas.set_playhead(self.current_time)
+        self.preview.set_time(self.current_time)
+        self._update_transport_labels()
+        player = self._preview_player
+        if player is not None:
+            try:
+                player.pause()
+            except Exception:  # noqa: BLE001
+                pass
+        self.statusBar().showMessage("Воспроизведение завершено", 2500)
+        self._request_still_frame()
+
+    def _on_play_tick(self) -> None:
+        """Таймер двигает курсор/субтитры по позиции QMediaPlayer; картинку даёт video sink."""
+        if not self._playing:
+            return
+        player = self._preview_player
+        if player is None:
+            return
+        try:
+            from PySide6.QtMultimedia import QMediaPlayer
+
+            if player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                return
+            pos = player.position()
+        except Exception:  # noqa: BLE001
+            return
+        if pos is None or pos < 0 or time.monotonic() < self._player_seek_skip_until:
+            return
+        duration = self.project.duration
+        t = max(0.0, min(float(pos) / 1000.0, duration))
+        self.current_time = t
+        self.timeline.canvas.set_playhead(t, ensure_visible=True)
+        self.preview.set_time(t)
+        self._update_transport_labels()
+
+    # ---------------- QMediaPlayer, QVideoSink и прокси ----------------
     def _ensure_preview_player(self):
         if self._preview_player is not None:
             return self._preview_player
         try:
-            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 
             output = QAudioOutput(self)
             output.setVolume(0.85)
+            sink = QVideoSink(self)
             player = QMediaPlayer(self)
             player.setAudioOutput(output)
-            player.mediaStatusChanged.connect(self._on_preview_media_status)
+            player.setVideoSink(sink)
+            player.mediaStatusChanged.connect(self._on_proxy_media_status)
             player.errorOccurred.connect(self._on_preview_player_error)
+            sink.videoFrameChanged.connect(self._on_proxy_video_frame)
             self._preview_audio_output = output
+            self._proxy_video_sink = sink
             self._preview_player = player
         except Exception:  # noqa: BLE001
             traceback.print_exc()
             self._preview_player = None
         return self._preview_player
 
-    def _start_preview_audio(self) -> None:
-        """Запустить звук превью. При изменении проекта WAV пересобирается в фоне."""
-        try:
-            player = self._ensure_preview_player()
-            if player is None:
-                return
-            from PySide6.QtMultimedia import QMediaPlayer
+    def _start_proxy_build(self) -> None:
+        """Точка входа фоновой сборки прокси; вызывается по таймеру после изменений."""
+        if not self.project.video_clips or self.project.duration <= 0.05:
+            return
+        fp = self._current_proxy_fp()
+        if fp == self._proxy_ready_fp and self._proxy_ready_path and Path(self._proxy_ready_path).exists():
+            if fp != self._proxy_loaded_fp and self._proxy_loading_fp != fp:
+                self._load_proxy_into_player(fp, self._proxy_ready_path)
+            return
+        if fp == self._proxy_failed_fp:
+            return
+        if fp == self._proxy_building_fp and self._proxy_worker is not None:
+            return
+        if self._proxy_worker is not None:
+            self._proxy_pending = (fp, self.project.clone())
+            if self._proxy_cancel_event is not None:
+                self._proxy_cancel_event.set()
+            return
+        self._begin_proxy_worker(fp, self.project.clone())
 
-            snapshot = self.project.snapshot()
-            if snapshot == self._preview_audio_failed_snapshot:
-                return
-            if snapshot == self._preview_audio_snapshot and snapshot == self._preview_audio_ready_snapshot and self._preview_audio_path and Path(self._preview_audio_path).exists():
-                status = player.mediaStatus()
-                if status in (
-                    QMediaPlayer.MediaStatus.LoadedMedia,
-                    QMediaPlayer.MediaStatus.BufferedMedia,
-                    QMediaPlayer.MediaStatus.EndOfMedia,
-                ):
-                    player.setPosition(max(0, int(self.current_time * 1000)))
-                    player.play()
-                    return
-                if status == QMediaPlayer.MediaStatus.LoadingMedia or self._preview_audio_loading:
-                    return
-            if snapshot == self._preview_audio_snapshot and any(w.isRunning() for w in self._preview_audio_workers):
-                return
+    def _begin_proxy_worker(self, fp: str, project_clone: Project) -> None:
+        self._proxy_generation += 1
+        gen = self._proxy_generation
+        try:
+            directory = cache_dir() / "preview"
+            directory.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            self._proxy_failed_fp = fp
+            self._proxy_failed_message = str(exc)
+            if self._playing:
+                self._playing = False
+                self.play_btn.set_playing(False)
+                self._play_timer.stop()
+            self.statusBar().showMessage(f"Не удалось создать папку превью: {exc}", 5000)
+            return
+        path = directory / f"proxy_{gen:04d}.mp4"
+        cancel = threading.Event()
+        self._proxy_cancel_event = cancel
+        self._proxy_building_fp = fp
+        from .. import preview_proxy
+
+        worker = TaskThread(
+            lambda: preview_proxy.render_preview_proxy(project_clone, path, cancel_event=cancel),
+            pass_progress=False, parent=self, quiet_errors=True,
+        )
+        self._proxy_worker = worker
+        self._track_thread(worker)
+
+        def succeeded(result, g=gen, p=path, f=fp):
+            self._on_proxy_worker_success(g, p, f)
+
+        def failed(err, g=gen, p=path, f=fp):
+            self._on_proxy_worker_failed(g, p, f, err)
+
+        worker.succeeded.connect(succeeded)
+        worker.failed.connect(failed)
+        worker.start()
+
+    def _finish_proxy_worker(self, gen: int):
+        """Снять текущего воркера и, если нужно, запустить сборку для ожидающего снимка."""
+        if gen != self._proxy_generation:
+            return None
+        self._proxy_worker = None
+        self._proxy_cancel_event = None
+        self._proxy_building_fp = ""
+        pending = self._proxy_pending
+        self._proxy_pending = None
+        if pending is not None:
+            pfp, pclone = pending
+            current_fp = self._current_proxy_fp()
+            if pfp != current_fp:
+                pfp, pclone = current_fp, self.project.clone()
+            if pfp == self._proxy_ready_fp and self._proxy_ready_path and Path(self._proxy_ready_path).exists():
+                if pfp != self._proxy_loaded_fp and self._proxy_loading_fp != pfp:
+                    self._load_proxy_into_player(pfp, self._proxy_ready_path)
+            elif pfp != self._proxy_failed_fp and self.project.video_clips:
+                self._begin_proxy_worker(pfp, pclone)
+            return None
+        return self._current_proxy_fp()
+
+    def _on_proxy_worker_success(self, gen: int, path: Path, fp: str) -> None:
+        if gen != self._proxy_generation:
+            self._unlink_quiet(path)
+            return
+        pending = self._proxy_pending
+        current_fp = self._current_proxy_fp()
+        if pending is not None or fp != current_fp:
+            self._unlink_quiet(path)
+            if pending is None and self.project.video_clips:
+                self._proxy_pending = (current_fp, self.project.clone())
+            self._finish_proxy_worker(gen)
+            return
+        self._proxy_worker = None
+        self._proxy_cancel_event = None
+        self._proxy_building_fp = ""
+        if self._proxy_ready_path and self._proxy_ready_path != str(path):
+            self._proxy_stale_paths.append(self._proxy_ready_path)
+        self._proxy_ready_fp = fp
+        self._proxy_ready_path = str(path)
+        self._proxy_failed_fp = ""
+        self._load_proxy_into_player(fp, str(path))
+
+    def _on_proxy_worker_failed(self, gen: int, path: Path, fp: str, error: str) -> None:
+        if gen != self._proxy_generation:
+            self._unlink_quiet(path)
+            return
+        self._unlink_quiet(path)
+        if self._proxy_pending is not None:
+            self._finish_proxy_worker(gen)
+            return
+        self._proxy_worker = None
+        self._proxy_cancel_event = None
+        self._proxy_building_fp = ""
+        current_fp = self._current_proxy_fp()
+        if fp != current_fp:
+            # Проект успел измениться: дождёмся сборки для актуального состояния.
+            if self.project.video_clips and current_fp != self._proxy_ready_fp:
+                if self._proxy_ready_fp == current_fp and self._proxy_ready_path:
+                    self._load_proxy_into_player(current_fp, self._proxy_ready_path)
+                else:
+                    self._proxy_timer.start()
+            return
+        self._proxy_failed_fp = fp
+        self._proxy_failed_message = str(error or "неизвестная ошибка")
+        if self._playing:
+            self._playing = False
+            self._play_timer.stop()
+            self.play_btn.set_playing(False)
+        self.statusBar().showMessage(
+            f"Не удалось подготовить плавное превью: {str(error)[:180]}. Показаны отдельные кадры.",
+            7000,
+        )
+        self._request_still_frame()
+
+    def _load_proxy_into_player(self, fp: str, path: str) -> None:
+        player = self._ensure_preview_player()
+        if player is None:
+            self._proxy_failed_fp = fp
+            if self._playing:
+                self._playing = False
+                self._play_timer.stop()
+                self.play_btn.set_playing(False)
+            return
+        self._proxy_loading_fp = fp
+        self._proxy_loaded_fp = ""
+        try:
             player.stop()
-            self._request_preview_audio_generation(snapshot)
+            player.setSource(QUrl.fromLocalFile(path))
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            self._preview_audio_failed_snapshot = self.project.snapshot()
+            self._proxy_loading_fp = ""
+            self._proxy_failed_fp = fp
+            self._proxy_failed_message = str(exc)
             if self._playing:
-                self.statusBar().showMessage(f"Звук превью недоступен: {str(exc)[:160]}", 4500)
+                self._playing = False
+                self._play_timer.stop()
+                self.play_btn.set_playing(False)
+            self.statusBar().showMessage(f"Не удалось открыть превью: {str(exc)[:180]}", 6000)
 
-    def _request_preview_audio_generation(self, snapshot: str) -> None:
-        """Запустить фоновую сборку WAV для текущего снимка проекта."""
+    def _on_proxy_media_status(self, status) -> None:
         try:
-            if snapshot == self._preview_audio_snapshot and any(w.isRunning() for w in self._preview_audio_workers):
-                return
-            self._preview_audio_snapshot = snapshot
-            self._preview_audio_ready_snapshot = ""
-            self._preview_audio_loading = False
-            from .. import preview_audio
+            from PySide6.QtMultimedia import QMediaPlayer
 
-            project_copy = self.project.clone()
-            self._preview_audio_counter += 1
-            path = cache_dir() / f"preview_audio_{self._preview_audio_counter:04d}.wav"
-            worker = TaskThread(
-                lambda: preview_audio.render_preview_audio(project_copy, path),
-                pass_progress=False, parent=self,
-            )
-            self._preview_audio_workers.append(worker)
-            self._track_thread(worker)
-
-            def ready(result, w=worker, snap=snapshot, out=path):
-                if w in self._preview_audio_workers:
-                    self._preview_audio_workers.remove(w)
-                self._on_preview_audio_ready(snap, out)
-
-            def failed(err, w=worker, snap=snapshot):
-                if w in self._preview_audio_workers:
-                    self._preview_audio_workers.remove(w)
-                self._preview_audio_failed_snapshot = snap
+            if status == QMediaPlayer.MediaStatus.EndOfMedia:
                 if self._playing:
-                    self.statusBar().showMessage(f"Звук превью недоступен: {str(err)[:160]}", 4500)
-
-            worker.succeeded.connect(ready)
-            worker.failed.connect(failed)
-            worker.start()
-        except Exception as exc:  # noqa: BLE001
-            traceback.print_exc()
-            self._preview_audio_failed_snapshot = self.project.snapshot()
-            if self._playing:
-                self.statusBar().showMessage(f"Звук превью недоступен: {str(exc)[:160]}", 4500)
-
-    def _prepare_preview_audio_idle(self) -> None:
-        """Заблаговременно собрать звук, пока пользователь не нажал Play."""
-        if self._playing or self.project.duration <= 0.05:
-            return
-        try:
-            snapshot = self.project.snapshot()
-            if snapshot in (self._preview_audio_snapshot, self._preview_audio_failed_snapshot):
-                return
-            if snapshot == self._preview_audio_ready_snapshot:
-                return
-            if any(w.isRunning() for w in self._preview_audio_workers):
-                return
-            from PySide6.QtMultimedia import QMediaPlayer
-
-            player = self._ensure_preview_player()
-            if player is None:
-                return
-            if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-                return
-            player.stop()
-            self._request_preview_audio_generation(snapshot)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _on_preview_audio_ready(self, snapshot: str, path: Path) -> None:
-        if snapshot != self._preview_audio_snapshot or self._preview_player is None:
-            return
-        player = self._preview_player
-        self._preview_audio_path = str(path)
-        self._preview_audio_ready_snapshot = snapshot
-        self._preview_audio_loading = True
-        try:
-            player.stop()
-            player.setSource(QUrl.fromLocalFile(str(path)))
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
-            self._preview_audio_loading = False
-            self._preview_audio_failed_snapshot = snapshot
-
-    def _on_preview_media_status(self, status) -> None:
-        try:
-            from PySide6.QtMultimedia import QMediaPlayer
-
-            if not self._preview_audio_loading:
+                    self._finish_playback_at_end()
                 return
             if status not in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
                 return
-            self._preview_audio_loading = False
-            player = self._preview_player
-            if (
-                player is not None and self._playing
-                and self._preview_audio_ready_snapshot == self._preview_audio_snapshot
-            ):
-                player.setPosition(max(0, int(self.current_time * 1000)))
-                player.play()
+            fp = self._proxy_loading_fp
+            if not fp or fp != self._proxy_ready_fp:
+                return
+            self._proxy_loading_fp = ""
+            self._proxy_loaded_fp = fp
+            if self._playing and self._current_proxy_fp() == fp:
+                self._start_proxy_playback()
+            elif not self._playing:
+                self._request_still_frame()
+            self._cleanup_stale_proxy_paths()
         except Exception:  # noqa: BLE001
             traceback.print_exc()
+
+    def _on_proxy_video_frame(self, frame) -> None:
+        if not self._playing:
+            return
+        try:
+            if self._proxy_loaded_fp != self._current_proxy_fp():
+                return
+            image = frame.toImage()
+            if image is None or image.isNull():
+                return
+            self.preview.set_frame(image, self.current_time, loading=False)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_preview_player_error(self, error, error_string: str = "") -> None:
         try:
@@ -1287,40 +1680,41 @@ class MainWindow(QMainWindow):
                 return
         except Exception:  # noqa: BLE001
             pass
-        self._preview_audio_loading = False
-        self._preview_audio_ready_snapshot = ""
-        self._preview_audio_failed_snapshot = self._preview_audio_snapshot
+        fp = self._proxy_loading_fp or self._current_proxy_fp()
+        self._proxy_loading_fp = ""
+        self._proxy_loaded_fp = ""
+        self._proxy_failed_fp = fp
+        self._proxy_failed_message = error_string or "ошибка аудиовыхода/видеовыхода"
         if self._playing:
-            self.statusBar().showMessage(f"Звук превью недоступен: {error_string or 'ошибка аудиовыхода'}", 4500)
+            self._playing = False
+            self._play_timer.stop()
+            self.play_btn.set_playing(False)
+        self.statusBar().showMessage(
+            f"Превью недоступно: {self._proxy_failed_message[:180]}", 6000,
+        )
+        self._request_still_frame()
 
-    def _pause_preview_audio(self) -> None:
-        player = self._preview_player
-        if player is None:
-            return
+    def _cleanup_stale_proxy_paths(self) -> None:
+        keep = {self._proxy_ready_path}
+        remaining: list[str] = []
+        for path in self._proxy_stale_paths:
+            if path in keep:
+                continue
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                remaining.append(path)
+        self._proxy_stale_paths = remaining
+
+    @staticmethod
+    def _unlink_quiet(path: str | Path) -> None:
         try:
-            from PySide6.QtMultimedia import QMediaPlayer
-
-            if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-                player.pause()
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _sync_preview_audio_to_time(self) -> None:
-        player = self._preview_player
-        if player is None or not self._playing:
-            return
-        try:
-            from PySide6.QtMultimedia import QMediaPlayer
-
-            if (
-                player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-                and self._preview_audio_ready_snapshot == self.project.snapshot()
-            ):
-                player.setPosition(max(0, int(self.current_time * 1000)))
-        except Exception:  # noqa: BLE001
+            Path(path).unlink(missing_ok=True)
+        except OSError:
             pass
 
     def _dispose_preview_audio(self) -> None:
+        """Остановить проигрыватель превью и освободить файлы прокси."""
         player = self._preview_player
         if player is not None:
             try:
@@ -1330,47 +1724,17 @@ class MainWindow(QMainWindow):
                 pass
         self._preview_player = None
         self._preview_audio_output = None
-        self._preview_audio_ready_snapshot = ""
-        self._preview_audio_loading = False
-
-    def _pause_playback(self) -> None:
-        if not self._playing:
-            return
-        self._playing = False
-        self._play_timer.stop()
-        self.play_btn.set_playing(False)
-        self._pause_preview_audio()
-        self.preview.set_time(self.current_time)
-        self._update_transport_labels()
-
-    def _on_play_tick(self) -> None:
-        if not self._playing:
-            return
-        self._tick_playback()
-
-    def _tick_playback(self) -> None:
-        duration = self.project.duration
-        if duration <= 0.0:
-            self._pause_playback()
-            return
-        now = time.monotonic()
-        t = self._play_started_pos + (now - self._play_started_wall)
-        if t >= duration:
-            self.current_time = duration
-            self.timeline.canvas.set_playhead(duration, ensure_visible=True)
-            self.preview.set_time(max(0.0, duration - 0.001))
-            self._update_transport_labels()
-            self._latest_frame_gen = self._frame_loader.request(self.project, max(0.0, duration - 0.001), 360, 640)
-            self._pause_playback()
-            return
-        self.current_time = t
-        self.timeline.canvas.set_playhead(t, ensure_visible=True)
-        self.preview.set_time(t)
-        self._update_transport_labels()
-        if now - self._last_frame_request >= 0.045:
-            self._last_frame_request = now
-            target = min(t, max(0.0, duration - 0.001))
-            self._latest_frame_gen = self._frame_loader.request(self.project, target, 360, 640)
+        self._proxy_video_sink = None
+        self._proxy_loaded_fp = ""
+        self._proxy_loading_fp = ""
+        for path in [self._proxy_ready_path, *self._proxy_stale_paths]:
+            if path:
+                self._unlink_quiet(path)
+        self._proxy_stale_paths.clear()
+        self._proxy_ready_path = ""
+        self._proxy_ready_fp = ""
+        self._proxy_failed_fp = ""
+        self._proxy_building_fp = ""
 
     # ================================================================
     # Undo / снимки
@@ -1637,23 +2001,31 @@ class MainWindow(QMainWindow):
         """Дождаться фоновых потоков, иначе Qt уничтожит работающий QThread с ошибкой."""
         self._pause_playback()
         try:
-            self._preview_audio_prepare_timer.stop()
+            self._proxy_timer.stop()
         except Exception:  # noqa: BLE001
             pass
+        if self._proxy_cancel_event is not None:
+            try:
+                self._proxy_cancel_event.set()
+            except Exception:  # noqa: BLE001
+                pass
+        self._proxy_pending = None
         self._pending_snapshot = None
         # Список _background_threads хранит поток до его фактического завершения
         # (сигнал finished), даже если результат уже обработан и убрал его из
-        # профильного списка _waveform_workers / _preview_audio_workers.
+        # профильного списка _waveform_workers.
         for worker in list(self._background_threads):
             if worker.isRunning():
                 worker.wait(8000)
         self._waveform_workers.clear()
         self._auto_update_worker = None
+        self._proxy_worker = None
+        self._proxy_cancel_event = None
         try:
             self._frame_loader.pool.waitForDone(5000)
+            self._proxy_frame_loader.pool.waitForDone(3000)
         except Exception:  # noqa: BLE001
             pass
-        self._preview_audio_workers.clear()
         self._dispose_preview_audio()
 
     def _track_thread(self, worker: TaskThread) -> None:
@@ -1733,6 +2105,74 @@ class MainWindow(QMainWindow):
         if errors:
             QMessageBox.warning(self, "Добавить видео", "Не удалось добавить некоторые файлы:\n\n" + "\n".join(errors[:10]))
 
+    def _add_overlay_videos_dialog(self) -> None:
+        if not self.project.video_clips or self.project.base_video_duration < MIN_CLIP_DURATION:
+            QMessageBox.information(
+                self, "Наложить видео",
+                "Сначала добавьте основное видео на дорожку V1 — наложения рисуются поверх него.",
+            )
+            return
+        start = self._media_dialog_dir()
+        paths, _ = QFileDialog.getOpenFileNames(self, "Наложить видео поверх", start, VIDEO_FILTER)
+        if paths:
+            self._add_overlay_videos(paths)
+
+    def _add_overlay_videos(self, paths: list[str]) -> None:
+        """Добавить видео на новые дорожки наложения V2/V3… поверх основного V1."""
+        self._pause_playback()
+        media = self._media()
+        base_duration = self.project.base_video_duration
+        if base_duration < MIN_CLIP_DURATION:
+            QMessageBox.information(
+                self, "Наложить видео",
+                "Сначала добавьте основное видео на дорожку V1 — наложения рисуются поверх него.",
+            )
+            return
+        snapshot = self.project.snapshot()
+        added: list[VideoClip] = []
+        errors: list[str] = []
+        for raw in paths:
+            path = str(Path(raw).resolve())
+            try:
+                if not Path(path).exists():
+                    raise FileNotFoundError("файл не найден")
+                info = media.probe_media(path)
+                if not getattr(info, "has_video", False):
+                    errors.append(f"{Path(path).name}: нет видеодорожки")
+                    continue
+                if info.duration < MIN_CLIP_DURATION:
+                    errors.append(f"{Path(path).name}: слишком короткое видео")
+                    continue
+                track = self.project.next_video_track()
+                clip = add_video(
+                    self.project, path, info.duration, Path(path).stem,
+                    track=track, start=0.0, scale=0.45, x=0.72, y=0.28,
+                    mute_source_audio=True,
+                )
+                # Наложение не выходит за пределы основного видеоряда V1.
+                if clip.duration > base_duration:
+                    clip.out_point = clip.in_point + base_duration
+                latest_start = max(0.0, base_duration - clip.duration)
+                clip.start = max(0.0, min(self.current_time, latest_start))
+                added.append(clip)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{Path(path).name}: {exc}")
+        if added:
+            self.project._sync_layout()
+            self._push_undo(snapshot)
+            self.dirty = True
+            self.selected_id = added[-1].id
+            self.current_time = self.project.start_of(self.selected_id) or 0.0
+            self._refresh_all()
+            QTimer.singleShot(0, self.timeline.fit_to_width)
+            QTimer.singleShot(0, self._reveal_overlay_controls)
+            tracks = ", ".join(f"V{c.track + 1}" for c in added)
+            self.statusBar().showMessage(
+                f"Наложение добавлено: {len(added)} ({tracks}). Размер и положение — в свойствах справа.", 6000,
+            )
+        if errors:
+            QMessageBox.warning(self, "Наложить видео", "Не удалось добавить некоторые файлы:\n\n" + "\n".join(errors[:10]))
+
     def _add_audio_dialog(self, kind: str) -> None:
         start = self._audio_dialog_dir()
         title = "Добавить музыку" if kind == "music" else "Добавить озвучку"
@@ -1763,7 +2203,12 @@ class MainWindow(QMainWindow):
                     errors.append(f"{Path(path).name}: нет аудиодорожки")
                     continue
                 title = Path(path).stem
-                clip = add_audio(self.project, path, info.duration, kind=kind, title=title)
+                # Каждый новый звук — на собственную дорожку (A1, A2, A3…), все звучат параллельно.
+                track = self.project.next_audio_track()
+                clip = add_audio(
+                    self.project, path, info.duration, kind=kind, title=title,
+                    track=track, start=0.0,
+                )
                 added.append(clip)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{Path(path).name}: {exc}")
@@ -1776,7 +2221,9 @@ class MainWindow(QMainWindow):
             for clip in added:
                 self._ensure_waveform(clip.path)
             kind_name = "музыки" if kind == "music" else "озвучки"
-            self.statusBar().showMessage(f"Добавлено {kind_name}: {len(added)}", 4000)
+            self.statusBar().showMessage(
+                f"Добавлено {kind_name}: {len(added)} · новые звуковые дорожки — {self.project.audio_track_count}", 4500,
+            )
         if errors:
             QMessageBox.warning(self, "Добавить аудио", "Не удалось добавить некоторые файлы:\n\n" + "\n".join(errors[:10]))
 
@@ -1805,6 +2252,7 @@ class MainWindow(QMainWindow):
 
     def _record_voice(self) -> None:
         self._pause_playback()
+        record_start = max(0.0, min(self.current_time, self.project.duration))
         dialog = RecordDialog(self)
         if dialog.exec() != RecordDialog.DialogCode.Accepted or not dialog.result_path:
             return
@@ -1819,14 +2267,20 @@ class MainWindow(QMainWindow):
             return
         snapshot = self.project.snapshot()
         number = sum(1 for c in self.project.audio_clips if c.kind == "voice") + 1
-        clip = add_audio(self.project, path, info.duration, kind="voice", title=f"Моя озвучка {number}", captions_enabled=True)
+        track = self.project.next_audio_track()
+        clip = add_audio(
+            self.project, path, info.duration, kind="voice", title=f"Моя озвучка {number}",
+            captions_enabled=True, track=track, start=record_start,
+        )
         self._push_undo(snapshot)
         self.dirty = True
         self.selected_id = clip.id
         self.current_time = self.project.start_of(clip.id) or 0.0
         self._refresh_all()
         self._ensure_waveform(path)
-        self.statusBar().showMessage("Озвучка записана и добавлена на аудиодорожку. Теперь можно распознать субтитры.", 6000)
+        self.statusBar().showMessage(
+            f"Озвучка записана на отдельную дорожку A{track + 1}. Теперь можно распознать субтитры.", 6000,
+        )
 
     # ================================================================
     # Операции монтажа
@@ -1843,9 +2297,16 @@ class MainWindow(QMainWindow):
         track, index, clip = found
         snapshot = self.project.snapshot()
         sibling_id = ""
-        clips = self.project.track_clips(track)
-        if len(clips) > 1:
-            sibling_id = clips[index - 1].id if index > 0 else clips[index + 1].id
+        lane = sorted(
+            (c for c in self.project.track_clips(track) if c.track == clip.track),
+            key=lambda c: c.start,
+        )
+        if len(lane) > 1:
+            pos = next((i for i, c in enumerate(lane) if c.id == clip.id), -1)
+            if pos > 0:
+                sibling_id = lane[pos - 1].id
+            elif pos + 1 < len(lane):
+                sibling_id = lane[pos + 1].id
         if not delete_clip(self.project, clip.id):
             return
         self._push_undo(snapshot)
@@ -1914,11 +2375,16 @@ class MainWindow(QMainWindow):
                 self, "Склеить с предыдущим",
                 "Склеить можно только соседние непрерывные части одного и того же исходника "
                 "(например, после разделения или обрезки).\n\n"
-                "Разные видео уже находятся на одном общем видеоряде — они просто идут подряд. "
-                "Чтобы добавить ещё одно видео, нажмите «Видео».",
+                "На дорожке V1 разные видео идут подряд; на дорожках наложения V2+ они лежат в своих временных позициях. "
+                "Чтобы добавить ещё одно видео, нажмите «Видео» или «Наложить видео поверх».",
             )
             return
-        prev_id = self.project.track_clips(track)[index - 1].id
+        lane = sorted(
+            (c for c in self.project.track_clips(track) if c.track == clip.track),
+            key=lambda c: c.start,
+        )
+        pos = next((i for i, c in enumerate(lane) if c.id == clip.id), -1)
+        prev_id = lane[pos - 1].id if pos > 0 else ""
         snapshot = self.project.snapshot()
         if not join_with_previous(self.project, clip.id):
             return
@@ -1967,6 +2433,67 @@ class MainWindow(QMainWindow):
         self._refresh_all()
         self.statusBar().showMessage("Границы фрагмента применены", 3500)
 
+    def _apply_video_layer(self) -> None:
+        """Применить старт, размер и положение наложенного видео (V2+)."""
+        found = self._selected_clip()
+        if not found or found[0] != "video":
+            return
+        clip: VideoClip = found[2]
+        if clip.track == 0:
+            self.statusBar().showMessage(
+                "Основное видео V1 занимает весь кадр. Наложение настраивается у клипов V2+.", 4500,
+            )
+            return
+        new_start = max(0.0, float(self.video_layer_start_spin.value()))
+        scale = float(self.video_scale_spin.value()) / 100.0
+        x = float(self.video_pos_x_spin.value()) / 100.0
+        y = float(self.video_pos_y_spin.value()) / 100.0
+        if (
+            abs(new_start - clip.start) < 0.005
+            and abs(scale - clip.scale) < 0.0005
+            and abs(x - clip.x) < 0.0005
+            and abs(y - clip.y) < 0.0005
+        ):
+            self.statusBar().showMessage("Положение наложения не изменилось", 2500)
+            return
+        snapshot = self.project.snapshot()
+        self._pause_playback()
+        clip.start = new_start
+        clip.scale = min(2.0, max(0.1, scale))
+        clip.x = min(1.0, max(0.0, x))
+        clip.y = min(1.0, max(0.0, y))
+        self.project._sync_layout()
+        self._push_undo(snapshot)
+        self.dirty = True
+        self.current_time = max(0.0, min(self.current_time, self.project.duration))
+        self._refresh_all()
+        self.statusBar().showMessage(
+            f"Наложение V{clip.track + 1}: начало {clip.start:.2f} с, размер {clip.scale * 100:.0f} %, "
+            f"центр ({clip.x * 100:.0f} %, {clip.y * 100:.0f} %)", 5000,
+        )
+
+    def _apply_audio_start(self) -> None:
+        """Сдвинуть выбранный аудиофрагмент по времени; его дорожка остаётся отдельной."""
+        found = self._selected_clip()
+        if not found or found[0] != "audio":
+            return
+        clip: AudioClip = found[2]
+        new_start = max(0.0, float(self.audio_start_spin.value()))
+        if abs(new_start - clip.start) < 0.005:
+            self.statusBar().showMessage("Начало аудиофрагмента не изменилось", 2500)
+            return
+        snapshot = self.project.snapshot()
+        self._pause_playback()
+        clip.start = new_start
+        self.project._sync_layout()
+        self._push_undo(snapshot)
+        self.dirty = True
+        self.current_time = max(0.0, min(clip.start, self.project.duration))
+        self._refresh_all()
+        self.statusBar().showMessage(
+            f"Аудиофрагмент начинается с {clip.start:.2f} с на дорожке A{clip.track + 1}", 4500,
+        )
+
     def _on_audio_cc_toggled(self, checked: bool) -> None:
         if self._syncing_inspector:
             return
@@ -1982,6 +2509,146 @@ class MainWindow(QMainWindow):
         self.dirty = True
         self._refresh_all()
         self.statusBar().showMessage("Субтитры фрагмента " + ("включены" if checked else "выключены"), 3000)
+
+    # ================================================================
+    # Звук исходного видео и извлечение звуковой дорожки
+    # ================================================================
+    def _on_video_source_audio_toggled(self, checked: bool) -> None:
+        if self._syncing_inspector:
+            return
+        found = self._selected_clip()
+        if not found or found[0] != "video":
+            return
+        clip: VideoClip = found[2]
+        new_mute = not bool(checked)
+        if bool(clip.mute_source_audio) == new_mute:
+            return
+        snapshot = self.project.snapshot()
+        clip.mute_source_audio = new_mute
+        self._push_undo(snapshot)
+        self.dirty = True
+        self._refresh_all()
+        self.statusBar().showMessage(
+            "Звук исходного видео " + ("включён" if checked else "отключён"), 3500,
+        )
+
+    def _extract_audio_from_selected(self) -> None:
+        found = self._selected_clip()
+        if not found or found[0] != "video":
+            QMessageBox.information(
+                self, "Извлечь звук",
+                "Выберите видеоклип на таймлайне — звук извлекается из выбранного видеофрагмента.",
+            )
+            return
+        clip: VideoClip = found[2]
+        self._pause_playback()
+        media = self._media()
+        if not clip.path or not Path(clip.path).exists():
+            QMessageBox.warning(self, "Извлечь звук", f"Не найден исходный видеофайл:\n{clip.path}")
+            return
+        try:
+            info = media.probe_media(clip.path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Извлечь звук", f"Не удалось прочитать видеофайл:\n{exc}")
+            return
+        if not info.has_audio:
+            QMessageBox.information(
+                self, "Извлечь звук",
+                f"В файле «{Path(clip.path).name}» нет звуковой дорожки — извлекать нечего.",
+            )
+            return
+        video_start = self.project.start_of(clip.id) or 0.0
+        audio_duration = self.project.audio_duration
+        dialog = ExtractAudioDialog(clip.title or Path(clip.path).stem, video_start, audio_duration, self)
+        if dialog.exec() != ExtractAudioDialog.DialogCode.Accepted or not dialog.result_data:
+            return
+        mode = str(dialog.result_data.get("mode") or "add")
+        mute = bool(dialog.result_data.get("mute", False))
+
+        if mode == "save":
+            base = Path(clip.path).parent
+            if not base.is_dir():
+                base = Path(self._default_dialog_dir())
+            default = str(base / (_safe_filename(Path(clip.path).stem + " — звук") + ".wav"))
+            path, _ = QFileDialog.getSaveFileName(self, "Сохранить звук в WAV", default, "WAV аудио (*.wav)")
+            if not path:
+                return
+            if not path.lower().endswith(".wav"):
+                path += ".wav"
+            target_wav = Path(path)
+
+            def save_job(progress):
+                progress("Извлекаем звук из видео…")
+                return media.extract_audio_track(clip.path, target_wav, start=clip.in_point, end=clip.out_point)
+
+            status, result = self._execute_task("Извлечение звука", "Извлекаем звук из видео…", save_job)
+            if status == "error":
+                QMessageBox.warning(self, "Извлечь звук", f"Не удалось извлечь звук:\n{result}")
+                return
+            if status == "ok":
+                self.statusBar().showMessage(f"Звук сохранён: {result}", 7000)
+                QMessageBox.information(self, "Звук сохранён", f"Звуковая дорожка сохранена:\n{result}")
+            return
+
+        snapshot = self.project.snapshot()
+        try:
+            directory = cache_dir() / "extracted"
+            directory.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Извлечь звук", f"Не удалось создать папку для извлечённого звука:\n{exc}")
+            return
+        token = uuid.uuid4().hex[:8]
+        wav_path = directory / f"{_safe_filename(Path(clip.path).stem)}_audio_{token}.wav"
+
+        def job(progress):
+            progress("Извлекаем звуковую дорожку из видео…")
+            result_path = media.extract_audio_track(
+                clip.path, wav_path, start=clip.in_point, end=clip.out_point,
+            )
+            wav_info = media.probe_media(result_path)
+            return {
+                "path": str(result_path),
+                "duration": float(wav_info.duration or clip.duration),
+            }
+
+        status, result = self._execute_task("Извлечение звука", "Извлекаем звуковую дорожку из видео…", job)
+        if status == "error":
+            QMessageBox.warning(self, "Извлечь звук", f"Не удалось извлечь звук:\n{result}")
+            return
+        if status != "ok" or not isinstance(result, dict):
+            return
+        current = self.project.find(clip.id)
+        if not current or current[0] != "video":
+            QMessageBox.warning(self, "Извлечь звук", "Видеоклип был изменён или удалён во время извлечения.")
+            return
+        actual_clip: VideoClip = current[2]
+        try:
+            if mute:
+                actual_clip.mute_source_audio = True
+            # Новая отдельная дорожка: звук синхронен видео и не конфликтует с музыкой/записью.
+            track = self.project.next_audio_track()
+            title = f"{actual_clip.title or Path(actual_clip.path).stem} — звук"
+            extracted = add_audio(
+                self.project, str(result["path"]), float(result["duration"]),
+                kind="voice", title=title, captions_enabled=True,
+                track=track, start=float(actual_clip.start),
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Извлечь звук", f"Не удалось добавить звук в проект:\n{exc}")
+            return
+        self._push_undo(snapshot)
+        self.dirty = True
+        self.selected_id = extracted.id
+        self.current_time = self.project.start_of(extracted.id) or self.current_time
+        self._refresh_all()
+        self._ensure_waveform(extracted.path)
+        message = (
+            f"Звук извлечён: {float(result['duration']):.1f} с · новая дорожка A{extracted.track + 1} · "
+            f"начало {fmt_time(extracted.start)}"
+        )
+        if mute:
+            message += " · звук исходника отключён"
+        self.statusBar().showMessage(message + ". Ctrl+Z отменит действие.", 8000)
 
     # ================================================================
     # Субтитры
