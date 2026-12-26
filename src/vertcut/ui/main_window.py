@@ -1688,7 +1688,20 @@ class MainWindow(QMainWindow):
             for clip in reversed(self.project.video_clips):
                 if Path(clip.path).parent.exists():
                     return str(Path(clip.path).parent)
-        return QStandardPaths.writableLocation(QStandardPaths.StandardLocation.VideosLocation) or str(Path.home())
+        return self._default_dialog_dir()
+
+    @staticmethod
+    def _default_dialog_dir() -> str:
+        """Существующая папка для диалогов: «Видео», затем «Документы», затем домашняя."""
+        for location in (
+            QStandardPaths.StandardLocation.MoviesLocation,
+            QStandardPaths.StandardLocation.DocumentsLocation,
+            QStandardPaths.StandardLocation.HomeLocation,
+        ):
+            candidate = QStandardPaths.writableLocation(location)
+            if candidate and Path(candidate).is_dir():
+                return candidate
+        return str(Path.home())
 
     def _add_videos(self, paths: list[str]) -> None:
         self._pause_playback()
@@ -2220,8 +2233,7 @@ class MainWindow(QMainWindow):
         if self.project.path:
             base = str(Path(self.project.path).parent)
         if not base or not Path(base).exists():
-            base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.VideosLocation) or str(Path.home())
-            base = str(Path(base) / "VertoCut")
+            base = self._default_dialog_dir()
         default = str(Path(base) / (_safe_filename(self.project.name) + ".mp4"))
         path, _ = QFileDialog.getSaveFileName(self, "Экспортировать видео", default, EXPORT_FILTER)
         if not path:

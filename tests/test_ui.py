@@ -533,3 +533,66 @@ def test_playback_timer_advances_and_pause_stops(window, qapp, demo_media, monke
     assert window.current_time > paused_at
     window._toggle_play()
     assert not window._playing
+
+
+def test_add_video_music_and_voice_buttons_open_dialogs_without_errors(window, qapp, demo_media, monkeypatch):
+    """Регрессия: клики «+ Видео», «Музыка», «Озвучка» не должны падать из-за пути диалога."""
+    import sys
+    from PySide6.QtWidgets import QFileDialog
+
+    calls: list[tuple[str, str]] = []
+    source_by_title = {
+        "Добавить видео": str(demo_media["blue"]),
+        "Добавить музыку": str(demo_media["music"]),
+        "Добавить озвучку": str(demo_media["voice"]),
+    }
+
+    def fake_open(parent, title, start, filters):
+        calls.append((title, str(start)))
+        assert start and Path(start).is_dir(), f"Стартовая папка диалога не существует: {start}"
+        return ([source_by_title[title]], "")
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", staticmethod(fake_open))
+    errors: list[BaseException] = []
+    old_hook = sys.excepthook
+    sys.excepthook = lambda typ, val, tb: errors.append(val)
+    try:
+        window.add_video_btn.click()
+        qapp.processEvents()
+        window.add_music_btn.click()
+        qapp.processEvents()
+        window.add_voice_btn.click()
+        qapp.processEvents()
+    finally:
+        sys.excepthook = old_hook
+    assert not errors, f"Ошибка в обработчике кнопки: {errors[0]!r}"
+    assert [c[0] for c in calls] == ["Добавить видео", "Добавить музыку", "Добавить озвучку"]
+    assert all(Path(start).is_dir() for _, start in calls)
+    p = window.project
+    assert len(p.video_clips) == 1
+    assert len(p.audio_clips) == 2
+    assert p.audio_clips[0].kind == "music"
+    assert p.audio_clips[0].captions_enabled is False
+    assert p.audio_clips[1].kind == "voice"
+    assert p.audio_clips[1].captions_enabled is True
+    assert window.dirty
+    assert len(window.undo_stack) == 3
+
+
+def test_export_dialog_uses_existing_default_folder(window, qapp, demo_media, tmp_path, monkeypatch):
+    add_demo(window, demo_media)
+    window.project.path = ""
+    captured: list[str] = []
+    target = tmp_path / "export_from_dialog.mp4"
+
+    def fake_save(parent, title, default, filters):
+        captured.append(default)
+        return (str(target), "")
+
+    monkeypatch.setattr("vertcut.ui.main_window.QFileDialog.getSaveFileName", staticmethod(fake_save))
+    exported: list[str] = []
+    monkeypatch.setattr(window, "_export_to_file", lambda path, announce=True: exported.append(path) or True)
+    window._export_dialog()
+    assert captured and Path(captured[0]).parent.is_dir()
+    assert captured[0].lower().endswith(".mp4")
+    assert exported == [str(target)]

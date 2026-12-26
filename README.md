@@ -10,7 +10,7 @@
 ## Скачать и установить
 
 - **Windows 10/11, 64-bit.** Установщик офлайн (около 555 МБ): Python, Qt, FFmpeg и модель распознавания речи уже внутри, ничего скачивать при установке не нужно.
-- Скачайте `VertCut-Setup-1.0.0.exe` со страницы [последнего релиза](https://github.com/Freresk/vertcut/releases/latest) и запустите.
+- Скачайте `VertCut-Setup-1.0.1.exe` со страницы [последнего релиза](https://github.com/Freresk/vertcut/releases/latest) и запустите.
 - Мастер установит приложение в `%LOCALAPPDATA%\Programs\VertoCut` и создаст ярлык **VertoCut** на рабочем столе (а также в меню «Пуск»).
 - Если Windows SmartScreen покажет предупреждение о неизвестном издателе, нажмите «Подробнее» → «Выполнить в любом случае»: установщик не подписан платным сертификатом.
 - Приложение также можно запустить без установки командой `python run_vertcut.py` из папки с исходниками и подготовленным окружением (см. «Для разработчика»).
@@ -179,9 +179,9 @@ $env:QT_QPA_PLATFORM = "offscreen"
 Публикация релиза:
 
 ```powershell
-git tag v1.0.0
+git tag v1.0.1
 git push origin main --tags
-gh release create v1.0.0 dist\VertCut-Setup-1.0.0.exe dist\SHA256SUMS.txt --title "VertoCut 1.0.0" --notes-file RELEASE_NOTES.md
+gh release create v1.0.1 dist\VertCut-Setup-1.0.1.exe dist\SHA256SUMS.txt --title "VertoCut 1.0.1" --notes-file RELEASE_NOTES.md
 ```
 
 ## Сторонние компоненты
