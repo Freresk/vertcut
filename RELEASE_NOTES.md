@@ -38,6 +38,8 @@ SHA-256 установщика приложен в `SHA256SUMS.txt` к рели�
 Get-FileHash .\VertCut-Setup-1.0.0.exe -Algorithm SHA256
 ```
 
+`4096907490b4a58746df42a5b5932a4db0f7c434c8bf35f86d2033de53908785  VertCut-Setup-1.0.0.exe` (555,5 МБ).
+
 ## Лицензии
 
 Исходный код VertoCut — MIT. Сторонние компоненты (Python, Qt/PySide6, FFmpeg, faster-whisper, CTranslate2, PyAV, модель Whisper, Montserrat и др.) распространяются по своим лицензиям — см. `THIRD_PARTY_NOTICES.txt` в установленной папке и репозитории.
