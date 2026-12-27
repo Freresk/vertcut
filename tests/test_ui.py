@@ -85,7 +85,11 @@ def pump(app, ms: int = 80) -> None:
 
 
 def add_demo(window, media_files, caps: bool = False):
-    window._add_videos([str(media_files["blue"]), str(media_files["green"])])
+    # Базовая заготовка для большинства UI-тестов: две части основного видеоряда V1.
+    # (Кнопка «+ Видео» теперь кладёт каждое следующее видео сразу поверх на V2+.)
+    add_video(window.project, str(media_files["blue"].resolve()), 2.0, "blue")
+    add_video(window.project, str(media_files["green"].resolve()), 1.5, "green")
+    window._refresh_all()
     window._add_audio_files([str(media_files["voice"])], "voice")
     if caps:
         clip = window.project.audio_clips[0]
@@ -151,14 +155,17 @@ def test_inspector_trim_split_undo_redo(window, qapp, demo_media):
     window._apply_trim("video")
     assert vid.in_point == pytest.approx(0.4)
     assert vid.out_point == pytest.approx(1.4)
-    assert p.video_duration == pytest.approx(2.5)
+    # Свободный таймлайн: обрезка слева сдвигает старт V1, но не двигает второй клип.
+    assert vid.start == pytest.approx(0.4) and vid.duration == pytest.approx(1.0)
+    assert p.video_duration == pytest.approx(3.5)
     assert window.dirty
     before_undo = len(window.undo_stack)
     window.video_in_spin.setValue(0.8)
     window.video_out_spin.setValue(1.4)
     window._apply_trim("video")
-    assert p.video_duration == pytest.approx(2.1)
-    window._seek_to(0.3)  # внутри первого клипа (0.8..1.4 исходника), глобальное время 0.3
+    assert vid.start == pytest.approx(0.8) and vid.duration == pytest.approx(0.6)
+    assert p.video_duration == pytest.approx(3.5)
+    window._seek_to(1.1)  # внутри первого клипа теперь 0.8..1.4 на таймлайне
     assert window.selected_id == vid.id
     window._split_selected()
     assert len(p.video_clips) == 3
@@ -195,6 +202,9 @@ def test_delete_duplicate_join_reorder_via_ui(window, qapp, demo_media):
     assert p.video_clips[0].id == dup_id
     window._delete_selected()
     assert len(p.video_clips) == 2
+    # Свободный таймлайн: вернём оставшийся синий клип в начало, чтобы зелёный шёл следом.
+    assert window.project.move_clip(window.project.video_clips[0].id, 0.0, track=0)
+    window._refresh_all()
     # Разрезать и склеить обратно.
     window._on_timeline_selection(p.video_clips[0].id)
     window._seek_to(1.0)
@@ -772,51 +782,69 @@ def test_export_dialog_uses_existing_default_folder(window, qapp, demo_media, tm
     assert exported == [str(target)]
 
 
-def test_overlay_button_adds_video_track_and_layer_controls_apply(window, qapp, demo_media, monkeypatch):
+def test_add_video_button_first_v1_next_always_overlay_and_layer_controls_apply(window, qapp, demo_media, monkeypatch):
     from PySide6.QtWidgets import QFileDialog
 
-    add_demo(window, demo_media)
-    window.current_time = 0.75
+    assert not hasattr(window, "overlay_video_btn"), "Отдельной кнопки «Наложить видео поверх» быть не должно"
     calls: list[tuple[str, str]] = []
+    queue = [str(demo_media["blue"]), str(demo_media["green"]), str(demo_media["long"])]
 
     def fake_open(parent, title, start, filters):
         calls.append((title, str(start)))
-        return ([str(demo_media["green"])], "")
+        return ([queue.pop(0)], "")
 
     monkeypatch.setattr(QFileDialog, "getOpenFileNames", staticmethod(fake_open))
-    window.overlay_video_btn.click()
+    window.current_time = 0.0
+    window.add_video_btn.click()
     qapp.processEvents()
-    assert calls and calls[0][0] == "Наложить видео поверх" and Path(calls[0][1]).is_dir()
     p = window.project
+    assert calls and calls[0][0] == "Добавить видео" and Path(calls[0][1]).is_dir()
+    assert p.video_track_count == 1
+    first = p.video_clips[0]
+    assert first.track == 0 and first.start == pytest.approx(0.0) and first.scale == pytest.approx(1.0)
+    assert window.selected_id == first.id
+    assert window.video_layer_start_spin.isEnabled()  # «Начало» доступно и для V1
+
+    # Второе видео через обычную кнопку «+ Видео» сразу ложится поверх на V2.
+    window.current_time = 0.25
+    window.add_video_btn.click()
+    qapp.processEvents()
     assert p.video_track_count == 2
-    ov = next(c for c in p.video_clips if c.track == 1)
-    assert window.selected_id == ov.id
-    assert ov.start == pytest.approx(0.75)
-    assert ov.duration == pytest.approx(1.5)
-    assert ov.scale == pytest.approx(0.45)
-    assert ov.x == pytest.approx(0.72) and ov.y == pytest.approx(0.28)
-    assert ov.mute_source_audio is True
-    assert [l["kind"] for l in window.timeline.canvas._lanes()] == ["video", "video", "audio"]
+    second = next(c for c in p.video_clips if c.id != first.id)
+    assert second.track == 1 and second.start == pytest.approx(0.25)
+    assert second.scale == pytest.approx(0.45) and second.x == pytest.approx(0.72) and second.y == pytest.approx(0.28)
+    assert second.mute_source_audio is True
+
+    # Третье — на следующей дорожке V3; длинный файл обрезается по основе и встаёт с её начала.
+    window.current_time = 0.25
+    window.add_video_btn.click()
+    qapp.processEvents()
+    assert len(calls) == 3 and p.video_track_count == 3
+    third = next(c for c in p.video_clips if c.track == 2)
+    assert window.selected_id == third.id
+    assert third.start == pytest.approx(0.0) and third.duration == pytest.approx(2.0)
+    assert third.scale == pytest.approx(0.45) and third.mute_source_audio is True
+    assert [l["kind"] for l in window.timeline.canvas._lanes()] == ["video", "video", "video", "audio"]
     assert window.video_scale_spin.isEnabled() and window.video_scale_spin.value() == pytest.approx(45.0)
-    assert window.video_layer_start_spin.value() == pytest.approx(0.75)
+    assert window.video_layer_start_spin.value() == pytest.approx(0.0)
     assert window.inspector_scroll.horizontalScrollBar().maximum() == 0, "Свойства не должны обрезаться по горизонтали"
 
-    window.video_layer_start_spin.setValue(1.2)
+    window.video_layer_start_spin.setValue(0.4)
     window.video_scale_spin.setValue(60.0)
     window.video_pos_x_spin.setValue(30.0)
     window.video_pos_y_spin.setValue(40.0)
     undo_before = len(window.undo_stack)
     window.video_layer_apply_btn.click()
     qapp.processEvents()
-    ov = next(c for c in window.project.video_clips if c.id == ov.id)
-    assert ov.start == pytest.approx(1.2)
-    assert ov.scale == pytest.approx(0.6)
-    assert ov.x == pytest.approx(0.3) and ov.y == pytest.approx(0.4)
+    third = next(c for c in window.project.video_clips if c.id == third.id)
+    assert third.start == pytest.approx(0.4)
+    assert third.scale == pytest.approx(0.6)
+    assert third.x == pytest.approx(0.3) and third.y == pytest.approx(0.4)
     assert len(window.undo_stack) == undo_before + 1
     window._undo()
-    ov = next(c for c in window.project.video_clips if c.id == ov.id)
-    assert ov.start == pytest.approx(0.75) and ov.scale == pytest.approx(0.45)
-    assert ov.x == pytest.approx(0.72) and ov.y == pytest.approx(0.28)
+    third = next(c for c in window.project.video_clips if c.id == third.id)
+    assert third.start == pytest.approx(0.0) and third.scale == pytest.approx(0.45)
+    assert third.x == pytest.approx(0.72) and third.y == pytest.approx(0.28)
 
 
 def test_new_sounds_get_own_audio_tracks_and_can_start_at_different_times(window, qapp, demo_media):
@@ -858,6 +886,7 @@ def test_preview_proxy_shows_overlay_video_at_its_position_and_time(window, qapp
     window._refresh_all()
     fp = window._current_proxy_fp()
     assert wait_until(qapp, lambda: window._proxy_ready_fp == fp and window._proxy_loaded_fp == fp, 15.0)
+    assert wait_until(qapp, lambda: window.preview._frame is not None, 4.0)
 
     def pixel(x: int, y: int):
         image = window.preview._frame
@@ -918,7 +947,7 @@ def test_preview_drag_moves_and_resizes_v1_and_undo_restores(window, qapp, demo_
     pump(qapp, 80)
     assert window.preview.selected_video_id == v.id
     assert window.video_scale_spin.isEnabled() and window.video_pos_x_spin.isEnabled()
-    assert window.video_layer_apply_btn.isEnabled() and not window.video_layer_start_spin.isEnabled()
+    assert window.video_layer_apply_btn.isEnabled() and window.video_layer_start_spin.isEnabled()
     assert window.inspector_scroll.horizontalScrollBar().maximum() == 0
     frame = window.preview.video_rect()
     geometry = window.preview.video_geometry(v.id)
@@ -1040,3 +1069,135 @@ def test_preview_click_selects_overlay_then_drags_and_resizes_it(window, qapp, d
     assert resized.scale == pytest.approx(0.45 * 0.6, abs=0.04)
     assert resized.x == pytest.approx(0.62, abs=0.02) and resized.y == pytest.approx(0.33, abs=0.02)
     assert window.dirty
+
+
+def test_timeline_drag_moves_video_in_time_and_across_video_tracks(window, qapp, demo_media):
+    p = Project(name="Свободное перетаскивание")
+    v1 = add_video(p, str(demo_media["blue"].resolve()), 2.0, "Синий фон")
+    ov = add_video(
+        p, str(demo_media["green"].resolve()), 1.5, "Зелёный поверх",
+        track=1, start=0.4, scale=0.45, x=0.72, y=0.28, mute_source_audio=True,
+    )
+    window.project = p
+    window.current_time = 0.0
+    window.selected_id = ""
+    window._refresh_all()
+    window.timeline.fit_to_width()
+    pump(qapp, 100)
+    c = window.timeline.canvas
+    pps = c.px_per_sec
+    undo_before = len(window.undo_stack)
+
+    # V1: тянем тело клипа вправо на 0.5 с (не за край-триммер).
+    item = c._find_layout(v1.id)
+    assert item is not None
+    rect = item["rect"]
+    sx, sy = rect.center().x(), rect.center().y()
+    c.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, c, sx, sy))
+    assert c._mode == "move" and not c._move_dragging
+    c.mouseMoveEvent(_mouse(
+        QEvent.Type.MouseMove, c, sx + 0.5 * pps, sy,
+        button=Qt.MouseButton.NoButton, buttons=Qt.MouseButton.LeftButton,
+    ))
+    assert c._mode == "move" and c._move_dragging
+    c.mouseReleaseEvent(_mouse(
+        QEvent.Type.MouseButtonRelease, c, sx + 0.5 * pps, sy,
+        button=Qt.MouseButton.LeftButton, buttons=Qt.MouseButton.NoButton,
+    ))
+    v1_after = window.project.find(v1.id)[2]
+    assert v1_after.start == pytest.approx(0.5, abs=0.06) and v1_after.track == 0
+    assert len(window.undo_stack) == undo_before + 1
+    assert c._mode == ""
+    pump(qapp, 80)
+
+    # V2: сдвигаем на 0.2 с влево по времени.
+    item = c._find_layout(ov.id)
+    assert item is not None
+    rect = item["rect"]
+    ox, oy = rect.center().x(), rect.center().y()
+    c.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, c, ox, oy))
+    c.mouseMoveEvent(_mouse(
+        QEvent.Type.MouseMove, c, ox - 0.2 * pps, oy,
+        button=Qt.MouseButton.NoButton, buttons=Qt.MouseButton.LeftButton,
+    ))
+    c.mouseReleaseEvent(_mouse(
+        QEvent.Type.MouseButtonRelease, c, ox - 0.2 * pps, oy,
+        button=Qt.MouseButton.LeftButton, buttons=Qt.MouseButton.NoButton,
+    ))
+    ov_after = window.project.find(ov.id)[2]
+    assert ov_after.start == pytest.approx(0.2, abs=0.06) and ov_after.track == 1
+    assert len(window.undo_stack) == undo_before + 2
+    pump(qapp, 80)
+
+    # V2 → V1: переносим клип мышью на другую видеодорожку.
+    item = c._find_layout(ov.id)
+    assert item is not None
+    rect = item["rect"]
+    mx, my = rect.center().x(), rect.center().y()
+    target_y = c.lane_y("video", 0) + rect.height() / 2.0
+    c.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, c, mx, my))
+    c.mouseMoveEvent(_mouse(
+        QEvent.Type.MouseMove, c, mx, target_y,
+        button=Qt.MouseButton.NoButton, buttons=Qt.MouseButton.LeftButton,
+    ))
+    c.mouseReleaseEvent(_mouse(
+        QEvent.Type.MouseButtonRelease, c, mx, target_y,
+        button=Qt.MouseButton.LeftButton, buttons=Qt.MouseButton.NoButton,
+    ))
+    ov_moved = window.project.find(ov.id)[2]
+    assert ov_moved.track == 0
+    assert ov_moved.start == pytest.approx(0.2, abs=0.06)
+    assert [l["track_index"] for l in c._lanes() if l["kind"] == "video"] == [0]
+    assert len(window.undo_stack) == undo_before + 3
+    pump(qapp, 80)
+    window._undo()
+    pump(qapp, 80)
+    restored = window.project.find(ov.id)[2]
+    assert restored.track == 1 and restored.start == pytest.approx(0.2, abs=0.06)
+
+
+def test_preview_shrinks_v1_immediately_without_waiting_for_proxy_rebuild(window, qapp, demo_media):
+    """После изменения размера видео должно сразу уменьшиться на превью, даже пока прокси не готов."""
+    p = Project(name="Живой композит")
+    v = add_video(p, str(demo_media["blue"].resolve()), 2.0, "Синий")
+    add_video(
+        p, str(demo_media["green"].resolve()), 1.5, "Зелёный поверх",
+        track=1, start=0.3, scale=0.45, x=0.72, y=0.28, aspect=360.0 / 640.0,
+        mute_source_audio=True,
+    )
+    window.project = p
+    window.selected_id = v.id
+    window.current_time = 1.0
+    window._refresh_all()
+    # Запрещаем пересборку прокси на время теста: проверяем именно мгновенный композит.
+    window._proxy_timer.setInterval(600000)
+    window._proxy_timer.stop()
+    window.video_scale_spin.setValue(50.0)
+    window.video_pos_x_spin.setValue(30.0)
+    window.video_pos_y_spin.setValue(30.0)
+    window.video_layer_apply_btn.click()
+    qapp.processEvents()
+    frame = window.preview.video_rect()
+
+    def sample(fx: float, fy: float):
+        image = window.preview.grab().toImage()
+        return image.pixelColor(int(frame.left() + frame.width() * fx), int(frame.top() + frame.height() * fy))
+
+    def shrunk_visible() -> bool:
+        inside = sample(0.30, 0.30)
+        overlay = sample(0.72, 0.25)
+        outside = sample(0.85, 0.85)
+        return (
+            inside.blue() > inside.red() + 30
+            and overlay.green() > overlay.blue() + 15
+            and outside.blue() < 65 and outside.red() < 65
+        )
+
+    assert wait_until(qapp, shrunk_visible, 6.0, step=40), (
+        "Видео не уменьшилось на превью без ожидания прокси:",
+        sample(0.30, 0.30).getRgb(), sample(0.72, 0.25).getRgb(), sample(0.85, 0.85).getRgb(),
+        "live", window.preview._has_live_layers(), "source", window._still_source,
+    )
+    assert window.preview._has_live_layers()
+    assert window.preview._live_time == pytest.approx(1.0, abs=0.03)
+    assert window._still_source == "live"

@@ -121,7 +121,9 @@ def test_split_audio_keeps_captions_and_per_clip_switches():
 def test_trim_changes_duration_and_clamps():
     p, v1, *_ = make_project()
     assert trim_clip(p, v1.id, in_point=2.0, out_point=7.0) == pytest.approx((2.0, 7.0))
-    assert p.video_duration == pytest.approx(10.0)
+    # Свободный таймлайн: обрезка V1 не сдвигает следующие клипы V1, правый край остаётся на месте.
+    assert p.start_of(v1.id) == pytest.approx(2.0)
+    assert p.video_duration == pytest.approx(15.0)
     with pytest.raises(ValueError):
         trim_clip(p, v1.id, in_point=6.95, out_point=7.0)
     # Границы за пределами исходника обрезаются безопасно.
@@ -301,7 +303,7 @@ def test_save_load_roundtrip(tmp_path: Path):
     assert p.path == str(saved)
     raw = json.loads(saved.read_text(encoding="utf-8"))
     assert raw["format"] == "vertcut-project"
-    assert raw["version"] == 3
+    assert raw["version"] == 4
     loaded = load_project(saved)
     assert loaded.name == p.name
     assert loaded.subtitles_enabled is False

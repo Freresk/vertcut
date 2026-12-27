@@ -112,15 +112,44 @@ def test_video_overlay_tracks_and_audio_tracks_layout():
     assert p.start_of(m.id) == pytest.approx(0.0)
     assert p.next_video_track() == 2 and p.next_audio_track() == 2
 
-    # Удаление первого клипа V1 сдвигает остальные клипы базы, но не наложение.
+    # Свободный таймлайн: удаление первого клипа V1 не сдвигает остальные.
     assert delete_clip(p, v1.id)
-    assert [c.start for c in p.video_lanes()[0][1]] == [pytest.approx(0.0)]
+    assert [c.start for c in p.video_lanes()[0][1]] == [pytest.approx(2.0)]
     assert p.start_of(ov.id) == pytest.approx(0.5)
-    assert p.start_of(v2.id) == pytest.approx(0.0)
+    assert p.start_of(v2.id) == pytest.approx(2.0)
     # Удаление аудио на A1 не двигает клип на A2.
     assert delete_clip(p, m.id)
     assert p.start_of(v.id) == pytest.approx(0.75)
     assert p.audio_track_count == 1
+
+
+def test_video_clips_can_be_moved_freely_in_time_and_between_video_tracks():
+    p = Project()
+    a = add_video(p, "a.mp4", 5.0, "A")
+    b = add_video(p, "b.mp4", 3.0, "B")
+    assert [a.start, b.start] == [pytest.approx(0.0), pytest.approx(5.0)]
+    # Перенос на V2 и свободное время.
+    assert p.move_clip(b.id, 0.5, track=1)
+    assert p.start_of(b.id) == pytest.approx(0.5) and b.track == 1
+    assert [i for i, _ in p.video_lanes()] == [0, 1]
+    # Возврат на V1 в середину с перекрытием/разрывом — без автоматического выравнивания.
+    assert p.move_clip(b.id, 7.0, track=0)
+    assert [c.start for c in p.video_lanes()[0][1]] == [pytest.approx(0.0), pytest.approx(7.0)]
+    assert p.video_duration == pytest.approx(10.0)
+    # Удаление A не сдвигает B; _sync_layout не «схлопывает» осознанно расставленные клипы.
+    assert delete_clip(p, a.id)
+    assert b.start == pytest.approx(7.0)
+    assert p.video_duration == pytest.approx(10.0)
+    # Split/trim/duplicate тоже не двигают соседей.
+    right_id = split_clip(p, b.id, 8.0)
+    right = p.find(right_id)[2]
+    assert right.start == pytest.approx(8.0) and right.duration == pytest.approx(2.0)
+    trim_clip(p, right.id, in_point=1.5, out_point=3.0)
+    assert right.start == pytest.approx(8.5) and right.start + right.duration == pytest.approx(10.0)
+    assert b.start == pytest.approx(7.0) and b.duration == pytest.approx(1.0)
+    dup_id = duplicate_clip(p, right.id)
+    dup = p.find(dup_id)[2]
+    assert dup.start == pytest.approx(10.0)
 
 
 def test_overlay_split_trim_duplicate_and_save_roundtrip(tmp_path):
@@ -149,7 +178,9 @@ def test_overlay_split_trim_duplicate_and_save_roundtrip(tmp_path):
     assert dup_id
     assert len(p.video_lanes()[1][1]) == 3
     assert p.start_of(dup_id) == pytest.approx(right.start + right.duration)
-    assert not reorder_clip(p, right.id, -1)
+    # Перестановка «Раньше/Позже» для видео меняет старты с соседом по дорожке.
+    assert reorder_clip(p, right.id, -1)
+    assert right.start == pytest.approx(0.5) and left.start == pytest.approx(1.25)
 
     out = tmp_path / "multitrack.vcut"
     save_project(p, out)
@@ -158,7 +189,7 @@ def test_overlay_split_trim_duplicate_and_save_roundtrip(tmp_path):
     lane2 = loaded.video_lanes()[1][1]
     assert len(lane2) == 3
     saved = next(c for c in loaded.video_clips if c.id == right.id)
-    assert saved.track == 1 and saved.start == pytest.approx(1.25)
+    assert saved.track == 1 and saved.start == pytest.approx(0.5)
     assert saved.scale == pytest.approx(0.5) and saved.x == pytest.approx(0.7) and saved.y == pytest.approx(0.3)
     assert saved.mute_source_audio is True
 

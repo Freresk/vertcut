@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 PROJECT_FORMAT = "vertcut-project"
-PROJECT_VERSION = 3
+PROJECT_VERSION = 4
 PROJECT_EXTENSION = ".vcut"
 MIN_CLIP_DURATION = 0.20
 
@@ -296,14 +296,11 @@ class Project:
     # ---------- длительности и поиск ----------
     def _sync_layout(self) -> None:
         """Починить старты у «сырых» списков клипов (старые тесты/импорт без add_video)."""
-        base = sorted((c for c in self.video_clips if c.track == 0), key=lambda c: c.start)
-        cursor = 0.0
-        changed = False
-        for clip in base:
-            if abs(clip.start - cursor) > 1e-7:
-                changed = True
-            cursor += clip.duration
-        if changed:
+        base = [c for c in self.video_clips if c.track == 0]
+        # Сырой список из тестов/старого импорта: несколько клипов V1 без start
+        # (все нули) раскладываем последовательно. Осознанно расставленные времена,
+        # в том числе с промежутками после перетаскивания, не трогаем.
+        if len(base) > 1 and all(abs(c.start) <= 1e-9 for c in base):
             _reflow_track0(self, "video")
         audio0 = [c for c in self.audio_clips if c.track == 0]
         if len(audio0) > 1 and all(abs(c.start) <= 1e-9 for c in audio0):
@@ -514,7 +511,6 @@ class Project:
             _reflow_track0(project, "video")
             _reflow_track0(project, "audio")
         else:
-            _reflow_track0(project, "video")
             _sort_by_lane(project, "video")
             _sort_by_lane(project, "audio")
         return project
@@ -540,6 +536,9 @@ class Project:
 
     def join_with_previous(self, clip_id: str) -> bool:
         return join_with_previous(self, clip_id)
+
+    def move_clip(self, clip_id: str, start: float, track: int | None = None) -> bool:
+        return move_clip(self, clip_id, start, track=track)
 
 
 def save_project(project: Project, path: str | os.PathLike[str]) -> None:
@@ -696,8 +695,8 @@ def trim_clip(
 ) -> tuple[float, float]:
     """Изменить границы клипа. Возвращает новые (in_point, out_point).
 
-    У наложенного видео/аудио (track>0) обрезка слева сдвигает старт так, чтобы
-    правый край остался на месте. Основной видеоряд V1 перестраивается без разрывов.
+    У видео (любой дорожки) и аудио track>0 обрезка слева сдвигает старт так,
+    чтобы правый край остался на месте. Остальные клипы не сдвигаются.
     """
     found = project.find(clip_id)
     if not found:
@@ -710,14 +709,11 @@ def trim_clip(
     new_out = _clamp(new_out, 0.0, clip.source_duration)
     if new_out - new_in < MIN_CLIP_DURATION:
         raise ValueError(f"Минимальная длина фрагмента — {MIN_CLIP_DURATION:.1f} с.")
-    if clip.track > 0 and abs(new_in - old_in) > 1e-9:
+    if (track == "video" or clip.track > 0) and abs(new_in - old_in) > 1e-9:
         clip.start = max(0.0, clip.start + (new_in - old_in))
     clip.in_point = new_in
     clip.out_point = new_out
-    if track == "video" and clip.track == 0:
-        _reflow_track0(project, "video")
-    else:
-        _sort_by_lane(project, track)
+    _sort_by_lane(project, track)
     return new_in, new_out
 
 
@@ -762,10 +758,7 @@ def _split_one(project: Project, found: tuple[str, int, Any], t: float) -> str |
         return None
     right.start = clip.start + clip.duration
     project.track_clips(track).insert(index + 1, right)
-    if track == "video" and clip.track == 0:
-        _reflow_track0(project, "video")
-    else:
-        _sort_by_lane(project, track)
+    _sort_by_lane(project, track)
     return right.id
 
 
@@ -818,10 +811,7 @@ def delete_clip(project: Project, clip_id: str) -> bool:
         return False
     track, index, clip = found
     del project.track_clips(track)[index]
-    if track == "video" and clip.track == 0:
-        _reflow_track0(project, "video")
-    else:
-        _sort_by_lane(project, track)
+    _sort_by_lane(project, track)
     return True
 
 
@@ -834,10 +824,7 @@ def duplicate_clip(project: Project, clip_id: str) -> str | None:
     copied.id = new_id()
     copied.start = clip.start + clip.duration
     project.track_clips(track).insert(index + 1, copied)
-    if track == "video" and clip.track == 0:
-        _reflow_track0(project, "video")
-    else:
-        _sort_by_lane(project, track)
+    _sort_by_lane(project, track)
     return copied.id
 
 
@@ -884,25 +871,32 @@ def join_with_previous(project: Project, clip_id: str) -> bool:
                 seen.add(key)
         prev.captions.sort(key=lambda c: (c.start, c.end))
     project.track_clips(track).remove(clip)
-    if track == "video" and clip.track == 0:
-        _reflow_track0(project, "video")
-    else:
-        _sort_by_lane(project, track)
+    _sort_by_lane(project, track)
     return True
 
 
 def reorder_clip(project: Project, clip_id: str, direction: int) -> bool:
-    """Переставить клип на дорожке V1/A1 (для наложений порядок задаёт время старта)."""
+    """Переставить видео по времени среди соседей своей дорожки.
+
+    Для видео любого слоя меняются местами старты с соседним по времени клипом
+    (позиции остальных клипов сохраняются). Для устаревшей плотной ленты A1
+    сохраняется прежний порядок «вплотную».
+    """
     found = project.find(clip_id)
     if not found:
         return False
     track, _index, clip = found
-    if clip.track != 0:
-        return False
     lane = _lane_clips(project, track, clip.track)
     pos = next((i for i, c in enumerate(lane) if c.id == clip.id), -1)
     target = pos + (-1 if direction < 0 else 1)
     if pos < 0 or target < 0 or target >= len(lane):
+        return False
+    if track == "video":
+        other = lane[target]
+        clip.start, other.start = other.start, clip.start
+        _sort_by_lane(project, "video")
+        return True
+    if clip.track != 0:
         return False
     cursor = min(c.start for c in lane)
     lane[pos], lane[target] = lane[target], lane[pos]
@@ -910,6 +904,23 @@ def reorder_clip(project: Project, clip_id: str, direction: int) -> bool:
         item.start = cursor
         cursor += item.duration
     _sort_by_lane(project, track)
+    return True
+
+
+def move_clip(project: Project, clip_id: str, start: float, track: int | None = None) -> bool:
+    """Свободно переместить клип по времени и/или на другую дорожку того же типа.
+
+    Для видео доступны любые дорожки V1, V2, …; для аудио — A1, A2, ….
+    Другие клипы не сдвигаются; перекрытия на одной дорожке допустимы.
+    """
+    found = project.find(clip_id)
+    if not found:
+        return False
+    kind, _index, clip = found
+    new_track = clip.track if track is None else max(0, int(track))
+    clip.start = max(0.0, round(float(start), 4))
+    clip.track = new_track
+    _sort_by_lane(project, kind)
     return True
 
 
@@ -971,14 +982,21 @@ def apply_ai_cuts(
         )
         created.append(new_clip)
         cursor += new_clip.duration
+    original_end = clip.start + clip.duration
+    created_end = cursor
+    following = [
+        other for other in project.video_clips
+        if other.id != clip.id and other.track == clip.track
+        and other.start >= original_end - 1e-6
+    ]
+    shift = created_end - original_end
+    for other in following:
+        other.start = max(0.0, other.start + shift)
     clips = project.video_clips
     position = clips.index(clip)
     if mode == "replace":
         clips[position:position + 1] = created
     else:
         clips[position + 1:position + 1] = created
-    if clip.track == 0:
-        _reflow_track0(project, "video")
-    else:
-        _sort_by_lane(project, "video")
+    _sort_by_lane(project, "video")
     return [c.id for c in created]

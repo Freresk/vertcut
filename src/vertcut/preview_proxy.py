@@ -161,3 +161,70 @@ def extract_proxy_frame(proxy_path: str | os.PathLike[str], time: float, width: 
         if attempt == 1:
             break
     raise RuntimeError(f"Не удалось прочитать кадр из прокси: {last_error}")
+
+
+def extract_source_frame(
+    source_path: str | os.PathLike[str],
+    time: float,
+    *,
+    max_side: int = 640,
+) -> tuple[bytes, int, int]:
+    """Быстро достать один кадр исходника (PyAV) для живого композита превью.
+
+    Возвращает PNG-байты и реальные размеры уменьшенного кадра. В отличие от
+    ``render_project_frame`` не запускает ffmpeg и не зависит от числа клипов,
+    поэтому трансформацию геометрии можно показывать сразу, не дожидаясь
+    пересборки полного прокси.
+    """
+    path = str(source_path)
+    target = max(0.0, float(time))
+    last_error: Exception | None = None
+    for attempt in (0, 1):
+        container = None
+        try:
+            container = av.open(path)
+            stream = container.streams.video[0]
+            duration = 0.0
+            try:
+                if container.duration:
+                    duration = float(container.duration) / 1_000_000.0
+                elif stream.duration and stream.time_base:
+                    duration = float(stream.duration * stream.time_base)
+            except Exception:  # noqa: BLE001
+                duration = 0.0
+            wanted = target
+            if duration > 0:
+                wanted = min(wanted, max(0.0, duration - 0.035))
+            if attempt == 0:
+                try:
+                    ts = int(wanted / float(stream.time_base))
+                    container.seek(ts, stream=stream, backward=True, any_frame=False)
+                except Exception:  # noqa: BLE001
+                    pass
+            chosen = None
+            for frame in container.decode(stream):
+                if frame.time is None:
+                    continue
+                chosen = frame
+                if frame.time + 0.008 >= wanted:
+                    break
+            if chosen is None:
+                raise RuntimeError("В исходнике не найден кадр")
+            image = chosen.to_image().convert("RGB")
+            limit = max(64, int(max_side))
+            if max(image.size) > limit:
+                image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            return buffer.getvalue(), int(image.width), int(image.height)
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+        finally:
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        if attempt == 1:
+            break
+    raise RuntimeError(f"Не удалось прочитать кадр исходника: {last_error}")

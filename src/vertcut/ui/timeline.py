@@ -75,13 +75,18 @@ class TimelineCanvas(QWidget):
         self.selected_id: str = ""
         self._waveforms: dict[str, list[float] | None] = {}
         self._wave_loading: set[str] = set()
-        self._mode = ""  # "", "playhead", "trim"
+        self._mode = ""  # "", "playhead", "trim", "move"
         self._trim_edge = ""
         self._trim_clip_id = ""
         self._trim_start_x = 0.0
         self._trim_orig_in = 0.0
         self._trim_orig_out = 0.0
         self._trim_changed = False
+        self._move_clip_id = ""
+        self._move_start_x = 0.0
+        self._move_start_y = 0.0
+        self._move_grab_offset = 0.0
+        self._move_dragging = False
         self._drag_time = 0.0
         self._hover_clip_id = ""
         self._hover_edge = ""
@@ -89,7 +94,7 @@ class TimelineCanvas(QWidget):
         self.setMouseTracking(True)
         self.setFixedHeight(timeline_canvas_height())
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setToolTip("Тяните края клипа для обрезки • клик по линейке — переместить курсор • Ctrl+колесо — масштаб")
+        self.setToolTip("Тяните клип, чтобы переместить его по времени или на другую дорожку • края — обрезка • Ctrl+колесо — масштаб")
         self._last_trim_tip = ""
 
     # ------------------ настройка ------------------
@@ -97,6 +102,9 @@ class TimelineCanvas(QWidget):
         self.project = project
         self.selected_id = ""
         self._mode = ""
+        self._move_dragging = False
+        self._move_clip_id = ""
+        self._last_trim_tip = ""
         self.offset = 0.0
         self.playhead = 0.0
         self._update_canvas_height()
@@ -221,6 +229,16 @@ class TimelineCanvas(QWidget):
             y += LANE_H + LANE_GAP
         return TOP_PAD + RULER_H
 
+    def _lane_track_at(self, kind: str, y: float, fallback: int) -> int:
+        """Номер дорожки того же типа под курсором (для перетаскивания между слоями)."""
+        for lane in self._lanes():
+            if lane["kind"] != kind:
+                continue
+            lane_top = self.lane_y(kind, lane["track_index"])
+            if lane_top - LANE_GAP * 0.5 <= y <= lane_top + LANE_H + LANE_GAP * 0.5:
+                return int(lane["track_index"])
+        return int(fallback)
+
     def _clip_rect(self, track: str, track_index: int, start: float, duration: float) -> QRectF:
         x = self.time_to_x(start)
         w = duration * self.px_per_sec
@@ -322,7 +340,17 @@ class TimelineCanvas(QWidget):
                 self._last_trim_tip = ""
                 self._set_cursor("trim")
             else:
-                self._mode = ""
+                # Тело клипа: подготовка к свободному перетаскиванию по времени
+                # и между дорожками. Реальное движение начнётся после порога 4 px,
+                # поэтому простой клик по-прежнему только выбирает клип и двигает курсор.
+                self._mode = "move"
+                self._move_clip_id = clip.id
+                self._move_start_x = x
+                self._move_start_y = y
+                self._move_grab_offset = self.x_to_time(x) - float(clip.start)
+                self._move_dragging = False
+                self._drag_time = t
+                self._last_trim_tip = ""
                 self._set_cursor("inside")
             self.update()
         event.accept()
@@ -363,6 +391,37 @@ class TimelineCanvas(QWidget):
             self.modelChanged.emit()
             self.update()
             return
+        if self._mode == "move":
+            item = self._find_layout(self._move_clip_id)
+            if item is None:
+                self._mode = ""
+                self._move_dragging = False
+                self._last_trim_tip = ""
+                return
+            clip = item["clip"]
+            kind = item["track"]
+            dx = x - self._move_start_x
+            dy = y - self._move_start_y
+            if not self._move_dragging:
+                if abs(dx) < 4 and abs(dy) < 4:
+                    return
+                self._move_dragging = True
+                self.editStarted.emit()
+                self._set_cursor("move")
+            new_start = max(0.0, round(self.x_to_time(x) - self._move_grab_offset, 2))
+            target_track = self._lane_track_at(kind, y, clip.track)
+            if abs(new_start - clip.start) > 1e-6 or target_track != clip.track:
+                self.project.move_clip(clip.id, new_start, target_track)
+                self.selected_id = clip.id
+                self._update_canvas_height()
+                self._notify_scroll_range()
+                self._drag_time = new_start
+                self._last_trim_tip = (
+                    f"{fmt_time(new_start)}   ·   {'V' if kind == 'video' else 'A'}{target_track + 1}"
+                )
+                self.modelChanged.emit()
+                self.update()
+            return
         # Наведение: меняем курсор над краями/клипами.
         if y <= TOP_PAD + RULER_H and x >= GUTTER:
             self._hover_clip_id, self._hover_edge = "", ""
@@ -392,6 +451,16 @@ class TimelineCanvas(QWidget):
             self._mode = ""
             self._last_trim_tip = ""
             self.update()
+        elif self._mode == "move":
+            was_dragging = self._move_dragging
+            self._move_dragging = False
+            self._move_clip_id = ""
+            self._mode = ""
+            self._last_trim_tip = ""
+            self._set_cursor("default")
+            self.update()
+            if was_dragging:
+                self.editFinished.emit()
         elif self._mode == "playhead":
             self._mode = ""
             self._set_cursor("default")
@@ -430,6 +499,7 @@ class TimelineCanvas(QWidget):
             "edge": Qt.CursorShape.SizeHorCursor,
             "trim": Qt.CursorShape.SizeHorCursor,
             "inside": Qt.CursorShape.PointingHandCursor,
+            "move": Qt.CursorShape.ClosedHandCursor,
             "ruler": Qt.CursorShape.PointingHandCursor,
             "playhead": Qt.CursorShape.SizeHorCursor,
         }
@@ -518,7 +588,7 @@ class TimelineCanvas(QWidget):
         self._draw_playhead(painter)
 
         # Подсказка при перетаскивании края.
-        if self._mode == "trim" and self._last_trim_tip:
+        if (self._mode == "trim" or (self._mode == "move" and self._move_dragging)) and self._last_trim_tip:
             tip_font = QFont("Segoe UI", 9)
             tip_font.setWeight(QFont.Weight.DemiBold)
             painter.setFont(tip_font)
@@ -617,7 +687,7 @@ class TimelineCanvas(QWidget):
                 painter.drawRoundedRect(lane_rect.adjusted(1, 1, -1, -1), 10, 10)
                 hint = ""
                 if kind == "video" and track_index == 0:
-                    hint = "Перетащите видео сюда или нажмите «+ Видео»; «Наложить видео» добавит дорожку V2"
+                    hint = "Перетащите видео сюда или нажмите «+ Видео» — оно появится на отдельной дорожке"
                 elif kind == "audio" and track_index == 0:
                     hint = "Добавьте музыку или озвучку — появится отдельная звуковая дорожка"
                 if hint:

@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QStandardPaths, QTimer, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import QDesktopServices, QIcon, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
@@ -163,6 +163,9 @@ class MainWindow(QMainWindow):
         self._proxy_generation = 0
         self._proxy_stale_paths: list[str] = []
         self._player_seek_skip_until = 0.0
+        self._live_worker: TaskThread | None = None
+        self._live_pending: tuple[int, float] | None = None
+        self._live_generation = 0
         self._background_threads: set[TaskThread] = set()
         self._last_export_path = ""
         self._shortcuts: list[QShortcut] = []
@@ -318,7 +321,9 @@ class MainWindow(QMainWindow):
         self.add_video_btn = QPushButton("+   Видео")
         self.add_video_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.add_video_btn.setFixedHeight(42)
-        self.add_video_btn.setToolTip("Добавить одно или несколько видео на дорожку (MP4, MOV, MKV, WEBM…)")
+        self.add_video_btn.setToolTip(
+            "Добавить видео: первое станет основой V1, следующие сразу лягут поверх на V2, V3… (MP4, MOV, MKV, WEBM…)"
+        )
         self.add_video_btn.setStyleSheet(
             "QPushButton { background:#192950; color:#E1EAFF; border:1px solid #304A88; border-radius:10px; "
             "font-size:13px; font-weight:800; padding:8px 12px; }"
@@ -326,13 +331,6 @@ class MainWindow(QMainWindow):
             "QPushButton:pressed { background:#12203F; }"
         )
         v.addWidget(self.add_video_btn)
-
-        self.overlay_video_btn = _button(
-            "Наложить видео поверх", "tool",
-            "Добавить видео на новую дорожку V2/V3… поверх основного. Размер и положение настраиваются в свойствах.",
-        )
-        self.overlay_video_btn.setFixedHeight(32)
-        v.addWidget(self.overlay_video_btn)
 
         audio_row = QHBoxLayout()
         audio_row.setSpacing(7)
@@ -601,8 +599,8 @@ class MainWindow(QMainWindow):
         grid.setColumnStretch(1, 1)
         v.addLayout(grid)
         self.video_layer_apply_btn = _button(
-            "Применить наложение", "tool",
-            "Применить начало, размер и положение наложенного видео (Ctrl+Z отменит)",
+            "Применить размер и положение", "tool",
+            "Применить начало, размер и положение выбранного видео (Ctrl+Z отменит)",
         )
         v.addWidget(self.video_layer_apply_btn)
         sep = QFrame()
@@ -844,7 +842,6 @@ class MainWindow(QMainWindow):
         self.export_btn.clicked.connect(self._export_dialog)
 
         self.add_video_btn.clicked.connect(self._add_videos_dialog)
-        self.overlay_video_btn.clicked.connect(self._add_overlay_videos_dialog)
         self.add_music_btn.clicked.connect(lambda: self._add_audio_dialog("music"))
         self.add_voice_btn.clicked.connect(lambda: self._add_audio_dialog("voice"))
         self.record_btn.clicked.connect(self._record_voice)
@@ -1085,25 +1082,19 @@ class MainWindow(QMainWindow):
                 self.video_scale_spin.blockSignals(False)
                 self.video_pos_x_spin.blockSignals(False)
                 self.video_pos_y_spin.blockSignals(False)
-                is_overlay = clip.track > 0
-                self.video_layer_start_spin.setEnabled(is_overlay)
+                self.video_layer_start_spin.setEnabled(True)
                 self.video_scale_spin.setEnabled(True)
                 self.video_pos_x_spin.setEnabled(True)
                 self.video_pos_y_spin.setEnabled(True)
                 self.video_layer_apply_btn.setEnabled(True)
-                self.video_layer_apply_btn.setText("Применить наложение" if is_overlay else "Применить размер и положение")
-                if is_overlay:
-                    self.video_layer_hint.setText(
-                        f"Наложение V{clip.track + 1} поверх V1. Начало {fmt_time(clip.start)}, "
-                        f"размер {clip.scale * 100:.0f} %, центр ({clip.x * 100:.0f} %, {clip.y * 100:.0f} %). "
-                        "Размер и положение можно менять прямо на превью: тяните видео или его углы."
-                    )
-                else:
-                    self.video_layer_hint.setText(
-                        f"Основное видео V1: размер {clip.scale * 100:.0f} %, центр ({clip.x * 100:.0f} %, {clip.y * 100:.0f} %). "
-                        "Тяните видео или углы прямо на превью, либо задайте размер и центр здесь. "
-                        "Начало V1 задаётся порядком клипов; для наложений нажмите «Наложить видео поверх»."
-                    )
+                self.video_layer_apply_btn.setText("Применить размер и положение")
+                role = f"V{clip.track + 1}" + (" (поверх)" if clip.track > 0 else " (основа)")
+                self.video_layer_hint.setText(
+                    f"Видео {role}: начало {fmt_time(clip.start)}, размер {clip.scale * 100:.0f} %, "
+                    f"центр ({clip.x * 100:.0f} %, {clip.y * 100:.0f} %). Тяните видео или углы прямо на превью, "
+                    "либо задайте начало, размер и центр здесь. Клип можно перетаскивать по таймлайну "
+                    "вперёд/назад и на другую видеодорожку."
+                )
             else:
                 self.inspector_stack.setCurrentIndex(2)
                 self.audio_title_label.setText(clip.title or "Аудио")
@@ -1237,6 +1228,7 @@ class MainWindow(QMainWindow):
             self._latest_frame_gen = -1
             self._latest_proxy_frame_gen = -1
             self._still_source = ""
+            self.preview.clear_live_layers()
             self.preview.clear_frame("Добавьте видео")
             return
         self._request_still_frame()
@@ -1261,15 +1253,90 @@ class MainWindow(QMainWindow):
             # пуле: долгий кадр из исходника не задерживает перемотку.
             self._still_source = "proxy"
             self._frame_loader.cancel_pending()
+            self.preview.clear_live_layers()
             self._latest_proxy_frame_gen = self._proxy_frame_loader.request(
                 self.project, target, 360, 640, proxy_path=self._proxy_ready_path,
             )
             return
-        self._still_source = "source"
+        # Прокси для текущего состояния ещё не готов (например, после изменения
+        # размера/положения длинного ролика). Собираем быстрый статичный композит
+        # из кадров исходников с актуальной геометрией — без ожидания ffmpeg-прокси.
+        self._still_source = "live"
         self._proxy_frame_loader.cancel_pending()
-        self._latest_frame_gen = self._frame_loader.request(
-            self.project, target, 360, 640,
+        self._request_live_layers(target)
+
+    def _collect_live_layers(self, project: Project, at: float) -> dict:
+        """Фоновый сбор кадров исходников для быстрого композита (без Qt)."""
+        from ..preview_proxy import extract_source_frame
+
+        frames: dict[str, bytes] = {}
+        aspects: dict[str, float] = {}
+        for clip in project.video_clips:
+            if not (clip.start - 1e-6 <= at < clip.start + clip.duration):
+                continue
+            try:
+                if not clip.path or not Path(clip.path).is_file():
+                    continue
+                source_time = clip.in_point + (at - clip.start)
+                source_time = max(clip.in_point, min(clip.out_point - 0.001, source_time))
+                data, width, height = extract_source_frame(clip.path, source_time, max_side=640)
+                if data and width > 0 and height > 0:
+                    frames[clip.id] = data
+                    aspects[clip.id] = float(width) / float(height)
+            except Exception:  # noqa: BLE001
+                continue
+        return {"frames": frames, "aspects": aspects}
+
+    def _request_live_layers(self, at: float) -> None:
+        if not self.project.video_clips:
+            self.preview.clear_live_layers()
+            return
+        at = max(0.0, min(float(at), self.project.duration))
+        self._live_generation += 1
+        self._live_pending = (self._live_generation, at)
+        self._pump_live_requests()
+
+    def _pump_live_requests(self) -> None:
+        if self._live_worker is not None or self._live_pending is None:
+            return
+        token, at = self._live_pending
+        self._live_pending = None
+        project_copy = self.project.clone()
+        worker = TaskThread(
+            lambda: self._collect_live_layers(project_copy, at),
+            pass_progress=False, parent=self, quiet_errors=True,
         )
+        self._live_worker = worker
+        self._track_thread(worker)
+        worker.succeeded.connect(
+            lambda result, w=worker, t=token, a=at: self._on_live_layers_ready(w, t, a, result)
+        )
+        worker.failed.connect(
+            lambda error, w=worker, t=token: self._on_live_layers_failed(w, t, error)
+        )
+        worker.start()
+
+    def _on_live_layers_ready(self, worker: TaskThread, token: int, at: float, result) -> None:
+        if self._live_worker is worker:
+            self._live_worker = None
+        if (
+            token == self._live_generation
+            and abs(at - self.current_time) < 0.08
+            and isinstance(result, dict)
+        ):
+            images: dict[str, QImage] = {}
+            for clip_id, data in (result.get("frames") or {}).items():
+                image = QImage()
+                if data and image.loadFromData(data):
+                    images[clip_id] = image
+            if images:
+                self.preview.set_live_layers(images, result.get("aspects") or {}, at)
+        self._pump_live_requests()
+
+    def _on_live_layers_failed(self, worker: TaskThread, token: int, error: str) -> None:
+        if self._live_worker is worker:
+            self._live_worker = None
+        self._pump_live_requests()
 
     def _on_frame_loaded(self, generation: int, image) -> None:
         if generation != self._latest_frame_gen:
@@ -1666,6 +1733,7 @@ class MainWindow(QMainWindow):
                 return
             self._proxy_loading_fp = ""
             self._proxy_loaded_fp = fp
+            self.preview.clear_live_layers()
             if self._playing and self._current_proxy_fp() == fp:
                 self._start_proxy_playback()
             elif not self._playing:
@@ -1813,6 +1881,7 @@ class MainWindow(QMainWindow):
 
     def _on_timeline_edit_started(self) -> None:
         self._pause_playback()
+        self.preview.clear_live_layers()
         if self._pending_snapshot is None:
             self._pending_snapshot = self.project.snapshot()
 
@@ -1860,6 +1929,9 @@ class MainWindow(QMainWindow):
 
     def _on_preview_video_edit_started(self) -> None:
         self._pause_playback()
+        # Сырьевые кадры нужны, чтобы движение/масштаб были видны сразу, а не через
+        # время полной пересборки прокси (для длинного ролика это десятки секунд).
+        self._request_live_layers(self.current_time)
         if self._pending_snapshot is None:
             self._pending_snapshot = self.project.snapshot()
 
@@ -2128,59 +2200,9 @@ class MainWindow(QMainWindow):
         return str(Path.home())
 
     def _add_videos(self, paths: list[str]) -> None:
+        """Добавить видео. Первый ролик становится основой V1, каждый следующий — сразу поверх на новой дорожке V2+."""
         self._pause_playback()
         media = self._media()
-        snapshot = self.project.snapshot()
-        added: list[VideoClip] = []
-        errors: list[str] = []
-        for raw in paths:
-            path = str(Path(raw).resolve())
-            try:
-                if not Path(path).exists():
-                    raise FileNotFoundError("файл не найден")
-                info = media.probe_media(path)
-                if not getattr(info, "has_video", False):
-                    errors.append(f"{Path(path).name}: нет видеодорожки")
-                    continue
-                aspect = (float(info.width) / float(info.height)) if info.width and info.height else 0.0
-                clip = add_video(self.project, path, info.duration, Path(path).stem, aspect=aspect)
-                added.append(clip)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{Path(path).name}: {exc}")
-        if added:
-            self._push_undo(snapshot)
-            self.dirty = True
-            self.selected_id = added[-1].id
-            self.current_time = self.project.start_of(self.selected_id) or 0.0
-            self._refresh_all()
-            QTimer.singleShot(0, self.timeline.fit_to_width)
-            self.statusBar().showMessage(f"Добавлено видео: {len(added)}", 4000)
-        if errors:
-            QMessageBox.warning(self, "Добавить видео", "Не удалось добавить некоторые файлы:\n\n" + "\n".join(errors[:10]))
-
-    def _add_overlay_videos_dialog(self) -> None:
-        if not self.project.video_clips or self.project.base_video_duration < MIN_CLIP_DURATION:
-            QMessageBox.information(
-                self, "Наложить видео",
-                "Сначала добавьте основное видео на дорожку V1 — наложения рисуются поверх него.",
-            )
-            return
-        start = self._media_dialog_dir()
-        paths, _ = QFileDialog.getOpenFileNames(self, "Наложить видео поверх", start, VIDEO_FILTER)
-        if paths:
-            self._add_overlay_videos(paths)
-
-    def _add_overlay_videos(self, paths: list[str]) -> None:
-        """Добавить видео на новые дорожки наложения V2/V3… поверх основного V1."""
-        self._pause_playback()
-        media = self._media()
-        base_duration = self.project.base_video_duration
-        if base_duration < MIN_CLIP_DURATION:
-            QMessageBox.information(
-                self, "Наложить видео",
-                "Сначала добавьте основное видео на дорожку V1 — наложения рисуются поверх него.",
-            )
-            return
         snapshot = self.project.snapshot()
         added: list[VideoClip] = []
         errors: list[str] = []
@@ -2196,18 +2218,26 @@ class MainWindow(QMainWindow):
                 if info.duration < MIN_CLIP_DURATION:
                     errors.append(f"{Path(path).name}: слишком короткое видео")
                     continue
-                track = self.project.next_video_track()
-                clip = add_video(
-                    self.project, path, info.duration, Path(path).stem,
-                    track=track, start=0.0, scale=0.45, x=0.72, y=0.28,
-                    aspect=(float(info.width) / float(info.height)) if info.width and info.height else 0.0,
-                    mute_source_audio=True,
-                )
-                # Наложение не выходит за пределы основного видеоряда V1.
-                if clip.duration > base_duration:
-                    clip.out_point = clip.in_point + base_duration
-                latest_start = max(0.0, base_duration - clip.duration)
-                clip.start = max(0.0, min(self.current_time, latest_start))
+                aspect = (float(info.width) / float(info.height)) if info.width and info.height else 0.0
+                if self.project.base_video_duration < MIN_CLIP_DURATION:
+                    # Первое видео — основной полноэкранный видеоряд V1.
+                    clip = add_video(
+                        self.project, path, info.duration, Path(path).stem,
+                        aspect=aspect, start=0.0, scale=1.0, x=0.5, y=0.5,
+                    )
+                else:
+                    # Любое следующее видео сразу ложится поверх, на новую дорожку V2, V3, …
+                    base_duration = self.project.base_video_duration
+                    track = self.project.next_video_track()
+                    clip = add_video(
+                        self.project, path, info.duration, Path(path).stem,
+                        track=track, start=0.0, scale=0.45, x=0.72, y=0.28,
+                        aspect=aspect, mute_source_audio=True,
+                    )
+                    if clip.duration > base_duration:
+                        clip.out_point = clip.in_point + base_duration
+                    latest_start = max(0.0, base_duration - clip.duration)
+                    clip.start = max(0.0, min(self.current_time, latest_start))
                 added.append(clip)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{Path(path).name}: {exc}")
@@ -2219,13 +2249,16 @@ class MainWindow(QMainWindow):
             self.current_time = self.project.start_of(self.selected_id) or 0.0
             self._refresh_all()
             QTimer.singleShot(0, self.timeline.fit_to_width)
-            QTimer.singleShot(0, self._reveal_overlay_controls)
-            tracks = ", ".join(f"V{c.track + 1}" for c in added)
-            self.statusBar().showMessage(
-                f"Наложение добавлено: {len(added)} ({tracks}). Размер и положение — в свойствах справа.", 6000,
-            )
+            if any(c.track > 0 for c in added):
+                QTimer.singleShot(0, self._reveal_overlay_controls)
+            if len(added) == 1 and added[0].track == 0:
+                status = "Добавлено видео: 1 (основной видеоряд V1)"
+            else:
+                tracks = ", ".join(f"V{c.track + 1}" for c in added if c.track > 0)
+                status = f"Добавлено видео: {len(added)}; новые видео сразу поверх" + (f" ({tracks})" if tracks else "")
+            self.statusBar().showMessage(status + ". Тяните видео на превью или за углы, чтобы менять размер и положение.", 6500)
         if errors:
-            QMessageBox.warning(self, "Наложить видео", "Не удалось добавить некоторые файлы:\n\n" + "\n".join(errors[:10]))
+            QMessageBox.warning(self, "Добавить видео", "Не удалось добавить некоторые файлы:\n\n" + "\n".join(errors[:10]))
 
     def _add_audio_dialog(self, kind: str) -> None:
         start = self._audio_dialog_dir()
@@ -2429,8 +2462,8 @@ class MainWindow(QMainWindow):
                 self, "Склеить с предыдущим",
                 "Склеить можно только соседние непрерывные части одного и того же исходника "
                 "(например, после разделения или обрезки).\n\n"
-                "На дорожке V1 разные видео идут подряд; на дорожках наложения V2+ они лежат в своих временных позициях. "
-                "Чтобы добавить ещё одно видео, нажмите «Видео» или «Наложить видео поверх».",
+                "Видео на одной дорожке можно перетаскивать мышью по таймлайну и переносить на другую видеодорожку. "
+                "Чтобы добавить ещё одно видео поверх, нажмите «+ Видео».",
             )
             return
         lane = sorted(
@@ -2488,13 +2521,12 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Границы фрагмента применены", 3500)
 
     def _apply_video_layer(self) -> None:
-        """Применить старт (для V2+), размер и положение к любому видео, включая V1."""
+        """Применить начало, размер и положение к любому видео (V1 и V2+)."""
         found = self._selected_clip()
         if not found or found[0] != "video":
             return
         clip: VideoClip = found[2]
-        is_overlay = clip.track > 0
-        new_start = max(0.0, float(self.video_layer_start_spin.value())) if is_overlay else clip.start
+        new_start = max(0.0, float(self.video_layer_start_spin.value()))
         scale = float(self.video_scale_spin.value()) / 100.0
         x = float(self.video_pos_x_spin.value()) / 100.0
         y = float(self.video_pos_y_spin.value()) / 100.0
@@ -2508,15 +2540,17 @@ class MainWindow(QMainWindow):
             return
         snapshot = self.project.snapshot()
         self._pause_playback()
-        if is_overlay:
-            clip.start = new_start
+        start_changed = abs(new_start - clip.start) >= 0.005
+        clip.start = new_start
         clip.scale = min(2.0, max(0.1, scale))
         clip.x = min(1.0, max(0.0, x))
         clip.y = min(1.0, max(0.0, y))
         self.project._sync_layout()
         self._push_undo(snapshot)
         self.dirty = True
-        self.current_time = max(0.0, min(self.current_time, self.project.duration))
+        self.current_time = (
+            clip.start if start_changed else max(0.0, min(self.current_time, self.project.duration))
+        )
         self._refresh_all()
         self.statusBar().showMessage(
             f"Видео V{clip.track + 1}: начало {clip.start:.2f} с, размер {clip.scale * 100:.0f} %, "

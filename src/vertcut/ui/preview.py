@@ -96,10 +96,34 @@ class PreviewWidget(QWidget):
         self._video_drag_dist0 = 1.0
         self._hover_video_handle = ""
         self._hover_video_inside = False
+        self._live_layers: dict[str, QImage] = {}
+        self._live_layer_aspects: dict[str, float] = {}
+        self._live_time: float = -1.0
         self.setToolTip("Субтитр можно перетаскивать мышью прямо по превью")
 
     def set_project(self, project: Project | None) -> None:
+        if project is not self.project:
+            self._live_layers = {}
+            self._live_layer_aspects = {}
+            self._live_time = -1.0
         self.project = project
+
+    def set_live_layers(self, layers: dict[str, QImage], aspects: dict[str, float], time: float) -> None:
+        """Кадры исходников для мгновенного композита при изменении геометрии."""
+        self._live_layers = {k: v for k, v in (layers or {}).items() if v is not None and not v.isNull()}
+        self._live_layer_aspects = dict(aspects or {})
+        self._live_time = float(time)
+        self.update()
+
+    def clear_live_layers(self) -> None:
+        if self._live_layers or self._live_layer_aspects:
+            self._live_layers = {}
+            self._live_layer_aspects = {}
+            self._live_time = -1.0
+            self.update()
+
+    def _has_live_layers(self) -> bool:
+        return bool(self._live_layers) and abs(self._live_time - self._time) < 0.06
 
     def set_selected_clip(self, clip_id: str) -> None:
         """Какой клип выделен на таймлайне; если это видео — показываем рамку и ручки."""
@@ -181,6 +205,8 @@ class PreviewWidget(QWidget):
             aspect = float(project.width) / max(1.0, float(project.height))
         else:
             aspect = float(getattr(clip, "aspect", 0.0) or 0.0)
+            if aspect <= 0:
+                aspect = float(self._live_layer_aspects.get(clip.id, 0.0) or 0.0)
             if aspect <= 0:
                 aspect = float(project.width) / max(1.0, float(project.height))
         height = width / max(0.05, aspect)
@@ -343,8 +369,13 @@ class PreviewWidget(QWidget):
         clip.addRoundedRect(rect, 18, 18)
         painter.save()
         painter.setClipPath(clip)
-        if self._frame is not None and not self._frame.isNull():
-            painter.drawImage(rect, self._frame)
+        use_live = self._has_live_layers()
+        if use_live or (self._frame is not None and not self._frame.isNull()):
+            if use_live:
+                painter.fillRect(rect, QColor("#05070B"))
+                self._paint_live_video(painter, rect)
+            else:
+                painter.drawImage(rect, self._frame)
             # лёгкое затемнение низа, чтобы субтитр всегда читался
             grad = QLinearGradient(rect.left(), rect.bottom() - rect.height() * 0.32, rect.left(), rect.bottom())
             grad.setColorAt(0.0, QColor(0, 0, 0, 0))
@@ -376,6 +407,44 @@ class PreviewWidget(QWidget):
             painter.setFont(badge_font)
             painter.setPen(QColor("#E9EDF7"))
             painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "9:16")
+
+    def _paint_live_video(self, painter: QPainter, frame: QRectF) -> None:
+        """Собрать кадр из исходных кадров слоёв с текущими размерами/позициями.
+
+        Используется, пока полный прокси пересобирается: изменение геометрии
+        видно сразу, без ожидания ffmpeg.
+        """
+        project = self.project
+        if project is None:
+            return
+        at = self._live_time
+        layers = []
+        for index, clip in enumerate(project.video_clips):
+            if clip.id not in self._live_layers:
+                continue
+            if clip.start - 1e-6 <= at < clip.start + clip.duration:
+                layers.append((int(clip.track), float(clip.start), index, clip))
+        layers.sort(key=lambda item: (item[0], item[1], item[2]))
+        for _track, _start, _index, clip in layers:
+            image = self._live_layers.get(clip.id)
+            if image is None or image.isNull():
+                continue
+            dest = self._video_box(clip, frame)
+            if dest.width() <= 0.5 or dest.height() <= 0.5:
+                continue
+            sw, sh = float(image.width()), float(image.height())
+            source = QRectF(0.0, 0.0, sw, sh)
+            if int(clip.track) == 0:
+                # V1 повторяет экспорт: центральное кадрирование в пропорции проекта.
+                target_aspect = float(project.width) / max(1.0, float(project.height))
+                source_aspect = sw / max(1.0, sh)
+                if source_aspect > target_aspect:
+                    crop_w = sh * target_aspect
+                    source = QRectF((sw - crop_w) / 2.0, 0.0, crop_w, sh)
+                elif source_aspect < target_aspect:
+                    crop_h = sw / target_aspect
+                    source = QRectF(0.0, (sh - crop_h) / 2.0, sw, crop_h)
+            painter.drawImage(dest, image, source)
 
     def _paint_video_controls(self, painter: QPainter, frame: QRectF) -> None:
         clip = self._selected_active_video()
