@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
@@ -23,6 +24,10 @@ from ..theme import ACCENT, MUTED, PANEL, PANEL_ALT, TEXT, rgba
 
 _FONT_READY = False
 _CAPTION_FAMILY = "Montserrat"
+VIDEO_HANDLE_HIT = 12.0
+VIDEO_HANDLE_INSET = 11.0
+MIN_VIDEO_SCALE = 0.1
+MAX_VIDEO_SCALE = 2.0
 
 
 def ensure_caption_fonts() -> None:
@@ -60,6 +65,10 @@ class PreviewWidget(QWidget):
     captionEditStarted = Signal()
     captionMoved = Signal(float, float)
     captionEditFinished = Signal()
+    videoSelected = Signal(str)
+    videoEditStarted = Signal()
+    videoTransformChanged = Signal(str)
+    videoEditFinished = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -77,10 +86,34 @@ class PreviewWidget(QWidget):
         self._loading = False
         self._message = ""
         self._video_rect = QRectF()
+        self.selected_video_id: str = ""
+        self._playing_preview = False
+        self._video_drag_mode = ""  # "" | "move" | "resize"
+        self._video_drag_id = ""
+        self._video_drag_start = QPointF()
+        self._video_drag_origin = (0.5, 0.5, 1.0)
+        self._video_drag_center = QPointF()
+        self._video_drag_dist0 = 1.0
+        self._hover_video_handle = ""
+        self._hover_video_inside = False
         self.setToolTip("Субтитр можно перетаскивать мышью прямо по превью")
 
     def set_project(self, project: Project | None) -> None:
         self.project = project
+
+    def set_selected_clip(self, clip_id: str) -> None:
+        """Какой клип выделен на таймлайне; если это видео — показываем рамку и ручки."""
+        self.selected_video_id = clip_id or ""
+        self.update()
+
+    def set_playing(self, playing: bool) -> None:
+        """Во время воспроизведения ручки скрыты, чтобы не мешать просмотру."""
+        self._playing_preview = bool(playing)
+        if playing:
+            self._video_drag_mode = ""
+            self._hover_video_handle = ""
+            self._hover_video_inside = False
+        self.update()
 
     def set_frame(self, image: QImage | None, frame_time: float | None = None, loading: bool = False) -> None:
         self._frame = image
@@ -119,6 +152,103 @@ class PreviewWidget(QWidget):
 
     def video_rect(self) -> QRectF:
         return self._calc_video_rect()
+
+    # ---------------- геометрия видео-слоя и ручек ----------------
+    def _active_video_clips(self):
+        project = self.project
+        if project is None:
+            return []
+        t = self._time
+        layers = []
+        for index, clip in enumerate(project.video_clips):
+            if clip.start - 1e-6 <= t < clip.start + clip.duration:
+                layers.append((int(clip.track), float(clip.start), index, clip))
+        # Верхний слой — с большим номером дорожки; внутри дорожки — более поздний клип.
+        layers.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        return [item[3] for item in layers]
+
+    def _video_box(self, clip, frame: QRectF | None = None) -> QRectF:
+        """Прямоугольник видео в координатах виджета по его scale/x/y."""
+        project = self.project
+        if project is None or clip is None:
+            return QRectF()
+        frame = frame if frame is not None else self._calc_video_rect()
+        if frame.isEmpty():
+            return QRectF()
+        scale = max(MIN_VIDEO_SCALE, min(MAX_VIDEO_SCALE, float(clip.scale)))
+        width = frame.width() * scale
+        if int(getattr(clip, "track", 0)) == 0:
+            aspect = float(project.width) / max(1.0, float(project.height))
+        else:
+            aspect = float(getattr(clip, "aspect", 0.0) or 0.0)
+            if aspect <= 0:
+                aspect = float(project.width) / max(1.0, float(project.height))
+        height = width / max(0.05, aspect)
+        cx = frame.left() + float(clip.x) * frame.width()
+        cy = frame.top() + float(clip.y) * frame.height()
+        return QRectF(cx - width / 2.0, cy - height / 2.0, width, height)
+
+    def _video_handle_points(self, box: QRectF, frame: QRectF) -> dict[str, QPointF]:
+        inset = min(VIDEO_HANDLE_INSET, max(1.0, min(frame.width(), frame.height()) * 0.05))
+        left, right = frame.left() + inset, frame.right() - inset
+        top, bottom = frame.top() + inset, frame.bottom() - inset
+
+        def clamp_x(value: float) -> float:
+            return min(max(value, left), right)
+
+        def clamp_y(value: float) -> float:
+            return min(max(value, top), bottom)
+
+        return {
+            "tl": QPointF(clamp_x(box.left()), clamp_y(box.top())),
+            "tr": QPointF(clamp_x(box.right()), clamp_y(box.top())),
+            "bl": QPointF(clamp_x(box.left()), clamp_y(box.bottom())),
+            "br": QPointF(clamp_x(box.right()), clamp_y(box.bottom())),
+        }
+
+    def _selected_active_video(self):
+        project = self.project
+        if project is None or self._playing_preview or not self.selected_video_id:
+            return None
+        found = project.find(self.selected_video_id)
+        if not found or found[0] != "video":
+            return None
+        clip = found[2]
+        if clip.start - 1e-6 <= self._time < clip.start + clip.duration:
+            return clip
+        return None
+
+    def _selected_video_handle_at(self, pos: QPointF, frame: QRectF) -> str:
+        clip = self._selected_active_video()
+        if clip is None:
+            return ""
+        box = self._video_box(clip, frame)
+        for name, point in self._video_handle_points(box, frame).items():
+            if abs(pos.x() - point.x()) <= VIDEO_HANDLE_HIT and abs(pos.y() - point.y()) <= VIDEO_HANDLE_HIT:
+                return name
+        return ""
+
+    def _video_at(self, pos: QPointF, frame: QRectF):
+        if self._playing_preview or not frame.contains(pos):
+            return None
+        for clip in self._active_video_clips():
+            if self._video_box(clip, frame).contains(pos):
+                return clip
+        return None
+
+    def video_geometry(self, clip_id: str | None = None):
+        """Публичная геометрия для тестов/отладки: (clip, box, handles) или None."""
+        project = self.project
+        if project is None:
+            return None
+        clip_id = clip_id or self.selected_video_id
+        found = project.find(clip_id) if clip_id else None
+        if not found or found[0] != "video":
+            return None
+        frame = self._calc_video_rect()
+        clip = found[2]
+        box = self._video_box(clip, frame)
+        return clip, box, self._video_handle_points(box, frame)
 
     def caption_geometry(self) -> _CaptionGeometry | None:
         project = self.project
@@ -231,16 +361,64 @@ class PreviewWidget(QWidget):
         painter.setPen(pen)
         painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 18, 18)
 
-        # Маленький бейдж формата.
-        badge = QRectF(rect.left() + 10, rect.top() + 10, 48, 22)
+        if self._selected_active_video() is not None:
+            # Рамка и ручки выбранного видео; бейдж формата на время редактирования скрыт,
+            # чтобы не перекрывать верхнюю левую ручку.
+            self._paint_video_controls(painter, rect)
+        else:
+            # Маленький бейдж формата.
+            badge = QRectF(rect.left() + 10, rect.top() + 10, 48, 22)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(6, 8, 13, 155))
+            painter.drawRoundedRect(badge, 7, 7)
+            badge_font = QFont("Segoe UI", 8)
+            badge_font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(badge_font)
+            painter.setPen(QColor("#E9EDF7"))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "9:16")
+
+    def _paint_video_controls(self, painter: QPainter, frame: QRectF) -> None:
+        clip = self._selected_active_video()
+        if clip is None:
+            return
+        box = self._video_box(clip, frame)
+        # Пунктирная рамка клипа рисуется только внутри кадра превью.
+        painter.save()
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(frame, 18, 18)
+        painter.setClipPath(clip_path)
+        pen = QPen(QColor(ACCENT), 2.4, Qt.PenStyle.DashLine)
+        pen.setDashPattern([5.0, 3.0])
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(box.adjusted(1.0, 1.0, -1.0, -1.0), 6.0, 6.0)
+        painter.restore()
+        # Угловые ручки всегда остаются внутри кадра и доступны, даже если видео
+        # больше кадра или сдвинуто за его край.
+        handles = self._video_handle_points(box, frame)
+        for name, point in handles.items():
+            active = self._hover_video_handle == name or (
+                self._video_drag_mode == "resize" and self._video_drag_id == clip.id
+            )
+            radius = 6.6 if active else 5.4
+            painter.setPen(QPen(QColor("#101724"), 2.0))
+            painter.setBrush(QColor(ACCENT))
+            painter.drawEllipse(point, radius, radius)
+        # Небольшая подпись текущего размера рядом с рамкой.
+        label_font = QFont("Segoe UI", 8)
+        label_font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(label_font)
+        fm = QFontMetricsF(label_font)
+        label = f"V{int(clip.track) + 1} · {float(clip.scale) * 100:.0f} %"
+        tw = fm.horizontalAdvance(label) + 14
+        lx = min(max(box.left(), frame.left() + 8), frame.right() - tw - 8)
+        ly = min(max(box.top() - 26, frame.top() + 8), frame.bottom() - 28)
+        label_rect = QRectF(lx, ly, tw, 20)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(6, 8, 13, 155))
-        painter.drawRoundedRect(badge, 7, 7)
-        badge_font = QFont("Segoe UI", 8)
-        badge_font.setWeight(QFont.Weight.DemiBold)
-        painter.setFont(badge_font)
-        painter.setPen(QColor("#E9EDF7"))
-        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "9:16")
+        painter.setBrush(QColor(6, 8, 13, 205))
+        painter.drawRoundedRect(label_rect, 6, 6)
+        painter.setPen(QColor(ACCENT))
+        painter.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, label)
 
     def _paint_placeholder(self, painter: QPainter, rect: QRectF) -> None:
         grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
@@ -332,18 +510,73 @@ class PreviewWidget(QWidget):
                         painter.drawEllipse(QPointF(cx, cy), 3.4, 3.4)
 
     # ---------------- мышь ----------------
+    @staticmethod
+    def _resize_cursor(handle: str) -> Qt.CursorShape:
+        if handle in ("tl", "br"):
+            return Qt.CursorShape.SizeFDiagCursor
+        return Qt.CursorShape.SizeBDiagCursor
+
+    def _begin_video_drag(self, clip, pos: QPointF, mode: str, handle: str, frame: QRectF) -> None:
+        self._video_drag_mode = mode
+        self._video_drag_id = clip.id
+        self._video_drag_start = QPointF(pos)
+        self._video_drag_origin = (float(clip.x), float(clip.y), float(clip.scale))
+        box = self._video_box(clip, frame)
+        self._video_drag_center = box.center()
+        self._video_drag_dist0 = max(8.0, math.hypot(pos.x() - box.center().x(), pos.y() - box.center().y()))
+        self._hover_caption = False
+        self._hover_video_inside = True
+        self._hover_video_handle = ""
+        self.videoEditStarted.emit()
+        if mode == "resize":
+            self.setCursor(self._resize_cursor(handle))
+        else:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        self.update()
+
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            geo = self.caption_geometry()
-            if geo is not None and geo.hit_rect.contains(event.position()):
-                self._dragging = True
-                self._drag_offset = QPointF(geo.center_x - event.position().x(), (geo.top + geo.block_rect.height() / 2.0) - event.position().y())
-                self._hover_caption = True
-                self.captionEditStarted.emit()
-                self.setCursor(Qt.CursorShape.ClosedHandCursor)
-                self.update()
+        project = self.project
+        if event.button() != Qt.MouseButton.LeftButton or project is None or self._playing_preview:
+            super().mousePressEvent(event)
+            return
+        pos = event.position()
+        frame = self._calc_video_rect()
+        if frame.isEmpty():
+            super().mousePressEvent(event)
+            return
+        # 1. Ручки выбранного видео — изменение размера (приоритет выше субтитра).
+        handle = self._selected_video_handle_at(pos, frame)
+        if handle:
+            clip = self._selected_active_video()
+            if clip is not None:
+                self._begin_video_drag(clip, pos, "resize", handle, frame)
                 event.accept()
                 return
+        # 2. Субтитр под курсором — перетаскивание субтитра (как раньше).
+        geo = self.caption_geometry()
+        if geo is not None and geo.hit_rect.contains(pos):
+            self._dragging = True
+            self._drag_offset = QPointF(
+                geo.center_x - pos.x(),
+                (geo.top + geo.block_rect.height() / 2.0) - pos.y(),
+            )
+            self._hover_caption = True
+            self._hover_video_inside = False
+            self._hover_video_handle = ""
+            self.captionEditStarted.emit()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.update()
+            event.accept()
+            return
+        # 3. Любое видимое видео под курсором (сверху вниз): выбрать и сразу перемещать.
+        clip = self._video_at(pos, frame)
+        if clip is not None:
+            if clip.id != self.selected_video_id:
+                self.selected_video_id = clip.id
+                self.videoSelected.emit(clip.id)
+            self._begin_video_drag(clip, pos, "move", "", frame)
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
@@ -351,11 +584,46 @@ class PreviewWidget(QWidget):
         if project is None:
             super().mouseMoveEvent(event)
             return
+        pos = event.position()
+        # --- Перетаскивание / изменение размера видео ---
+        if self._video_drag_mode:
+            found = project.find(self._video_drag_id)
+            if not found or found[0] != "video":
+                self._video_drag_mode = ""
+                self._hover_video_inside = False
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                return
+            clip = found[2]
+            frame = self._calc_video_rect()
+            if frame.width() <= 0 or frame.height() <= 0:
+                return
+            if self._video_drag_mode == "move":
+                dx = (pos.x() - self._video_drag_start.x()) / frame.width()
+                dy = (pos.y() - self._video_drag_start.y()) / frame.height()
+                nx = min(1.0, max(0.0, self._video_drag_origin[0] + dx))
+                ny = min(1.0, max(0.0, self._video_drag_origin[1] + dy))
+                ny = min(1.0, max(0.0, ny))
+                if abs(nx - clip.x) > 1e-4 or abs(ny - clip.y) > 1e-4:
+                    clip.x = nx
+                    clip.y = ny
+                    self.videoTransformChanged.emit(clip.id)
+                    self.update()
+            else:
+                dist = math.hypot(pos.x() - self._video_drag_center.x(), pos.y() - self._video_drag_center.y())
+                new_scale = self._video_drag_origin[2] * dist / max(1.0, self._video_drag_dist0)
+                new_scale = min(MAX_VIDEO_SCALE, max(MIN_VIDEO_SCALE, round(new_scale, 3)))
+                if abs(new_scale - clip.scale) > 1e-4:
+                    clip.scale = new_scale
+                    self.videoTransformChanged.emit(clip.id)
+                    self.update()
+            event.accept()
+            return
+        # --- Перетаскивание субтитра ---
         if self._dragging:
             rect = self._calc_video_rect()
             if rect.width() > 0 and rect.height() > 0:
-                cx = event.position().x() + self._drag_offset.x()
-                cy = event.position().y() + self._drag_offset.y()
+                cx = pos.x() + self._drag_offset.x()
+                cy = pos.y() + self._drag_offset.y()
                 nx = max(0.04, min(0.96, (cx - rect.left()) / rect.width()))
                 ny = max(0.04, min(0.96, (cy - rect.top()) / rect.height()))
                 style = project.subtitle_style
@@ -366,16 +634,65 @@ class PreviewWidget(QWidget):
                     self.update()
             event.accept()
             return
+        # --- Наведение без нажатия: ручки → субтитр → видео → стрелка ---
+        frame = self._calc_video_rect()
+        if self._playing_preview or frame.isEmpty():
+            if self._hover_caption or self._hover_video_handle or self._hover_video_inside:
+                self._hover_caption = False
+                self._hover_video_handle = ""
+                self._hover_video_inside = False
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.update()
+            super().mouseMoveEvent(event)
+            return
+        handle = self._selected_video_handle_at(pos, frame)
+        if handle:
+            changed = self._hover_video_handle != handle or self._hover_video_inside or self._hover_caption
+            self._hover_video_handle = handle
+            self._hover_video_inside = False
+            self._hover_caption = False
+            self.setCursor(self._resize_cursor(handle))
+            if changed:
+                self.update()
+            event.accept()
+            return
         geo = self.caption_geometry()
-        hover = bool(geo is not None and geo.hit_rect.contains(event.position()))
-        if hover != self._hover_caption:
-            self._hover_caption = hover
-            self.setCursor(Qt.CursorShape.SizeAllCursor if hover else Qt.CursorShape.ArrowCursor)
+        over_caption = bool(geo is not None and geo.hit_rect.contains(pos))
+        if over_caption:
+            changed = not self._hover_caption or bool(self._hover_video_handle) or self._hover_video_inside
+            self._hover_caption = True
+            self._hover_video_handle = ""
+            self._hover_video_inside = False
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+            if changed:
+                self.update()
+            event.accept()
+            return
+        if self._hover_caption:
+            self._hover_caption = False
+        video = self._video_at(pos, frame)
+        inside = video is not None
+        if inside != self._hover_video_inside or self._hover_video_handle:
+            self._hover_video_inside = inside
+            self._hover_video_handle = ""
             self.update()
-        super().mouseMoveEvent(event)
+        self.setCursor(Qt.CursorShape.OpenHandCursor if inside else Qt.CursorShape.ArrowCursor)
+        event.accept()
 
     def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+        if self._video_drag_mode:
+            self._video_drag_mode = ""
+            self._hover_video_inside = False
+            self._hover_video_handle = ""
+            self.videoEditFinished.emit()
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.update()
+            event.accept()
+            return
+        if self._dragging:
             self._dragging = False
             self.setCursor(Qt.CursorShape.SizeAllCursor if self._hover_caption else Qt.CursorShape.ArrowCursor)
             self.captionEditFinished.emit()
@@ -385,10 +702,13 @@ class PreviewWidget(QWidget):
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event) -> None:
-        if not self._dragging and self._hover_caption:
-            self._hover_caption = False
-            self.setCursor(Qt.CursorShape.ArrowCursor)
-            self.update()
+        if not self._dragging and not self._video_drag_mode:
+            if self._hover_caption or self._hover_video_handle or self._hover_video_inside:
+                self._hover_caption = False
+                self._hover_video_handle = ""
+                self._hover_video_inside = False
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.update()
         super().leaveEvent(event)
 
     def sizeHint(self) -> QSize:

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 PROJECT_FORMAT = "vertcut-project"
-PROJECT_VERSION = 2
+PROJECT_VERSION = 3
 PROJECT_EXTENSION = ".vcut"
 MIN_CLIP_DURATION = 0.20
 
@@ -103,6 +103,7 @@ class VideoClip:
     scale: float = 1.0
     x: float = 0.5
     y: float = 0.5
+    aspect: float = 0.0  # ширина/высота исходника; 0 — неизвестно (9:16 для наложений)
     id: str = field(default_factory=new_id)
 
     def __post_init__(self) -> None:
@@ -116,6 +117,8 @@ class VideoClip:
         self.scale = _clamp(float(self.scale), 0.1, 3.0)
         self.x = _clamp(float(self.x), 0.0, 1.0)
         self.y = _clamp(float(self.y), 0.0, 1.0)
+        raw_aspect = float(self.aspect)
+        self.aspect = _clamp(raw_aspect, 0.05, 20.0) if raw_aspect > 0 else 0.0
 
     @property
     def duration(self) -> float:
@@ -135,6 +138,7 @@ class VideoClip:
             "scale": round(self.scale, 4),
             "x": round(self.x, 4),
             "y": round(self.y, 4),
+            "aspect": round(self.aspect, 5),
         }
 
     @classmethod
@@ -152,6 +156,7 @@ class VideoClip:
             scale=float(data.get("scale", 1.0) if data.get("scale") is not None else 1.0),
             x=float(data.get("x", 0.5) if data.get("x") is not None else 0.5),
             y=float(data.get("y", 0.5) if data.get("y") is not None else 0.5),
+            aspect=float(data.get("aspect", 0.0) or 0.0),
         )
 
 
@@ -614,6 +619,7 @@ def add_video(
     scale: float = 1.0,
     x: float = 0.5,
     y: float = 0.5,
+    aspect: float = 0.0,
     mute_source_audio: bool = False,
 ) -> VideoClip:
     """Добавить видео. V1 (track=0) — основной видеоряд, track>=1 — наложение поверх."""
@@ -637,6 +643,7 @@ def add_video(
         scale=scale,
         x=x,
         y=y,
+        aspect=aspect,
         mute_source_audio=bool(mute_source_audio),
     )
     project.video_clips.append(clip)
@@ -735,6 +742,7 @@ def _split_entity(entity: Any, cut_source: float) -> Any:
         right.scale = entity.scale
         right.x = entity.x
         right.y = entity.y
+        right.aspect = entity.aspect
     if isinstance(entity, AudioClip):
         right.kind = entity.kind
         right.captions_enabled = entity.captions_enabled
@@ -959,6 +967,7 @@ def apply_ai_cuts(
             scale=clip.scale,
             x=clip.x,
             y=clip.y,
+            aspect=clip.aspect,
         )
         created.append(new_clip)
         cursor += new_clip.duration

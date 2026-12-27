@@ -646,6 +646,6 @@ def test_export_errors_are_runtime_error(assets, tmp_path):
         export_project(beyond, out_beyond)
     message = str(excinfo.value)
     assert "Ошибка экспорта" in message and "ffmpeg" in message
-    assert "Invalid argument" in message or "Could not open encoder" in message
+    assert "beyond" in message and "blue.mp4" in message and "за пределами файла" in message
     assert not out_beyond.exists()
     assert [p.name for p in tmp_path.iterdir() if ".part-" in p.name] == []

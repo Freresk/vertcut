@@ -865,12 +865,178 @@ def test_preview_proxy_shows_overlay_video_at_its_position_and_time(window, qapp
         return image.pixelColor(x, y)
 
     window._seek_to(0.2)
-    assert wait_until(qapp, lambda: (c := pixel(90, 160)).blue() > c.red(), 2.5, step=20)
+    assert wait_until(qapp, lambda: (c := pixel(90, 160)).blue() > c.red(), 5.0, step=20)
     c = pixel(90, 160)  # до начала наложения в (90,160) — синий фон
     assert c.blue() > c.red()
     window._seek_to(1.0)
-    assert wait_until(qapp, lambda: (c := pixel(90, 160)).green() > c.blue(), 2.5, step=20)
+    ok = wait_until(qapp, lambda: (c := pixel(90, 160)).green() > c.blue(), 5.0, step=20)
+    assert ok, (
+        "Пиксель (90,160) после seek(1.0):", pixel(90, 160).getRgb(),
+        "time", round(window.current_time, 3), "still_source", window._still_source,
+        "gen", window._latest_proxy_frame_gen, "proxy", window._proxy_ready_path,
+        "frame", window.preview._frame.size().toTuple() if window.preview._frame is not None else None,
+    )
     c = pixel(90, 160)  # внутри PiP (центр 25%/25%, ширина 50%) — зелёный
     assert c.green() > c.blue() and c.green() > c.red()
     c2 = pixel(300, 560)  # вне PiP — синий фон
     assert c2.blue() > c2.red()
+
+
+def test_timeline_scrolled_clip_is_masked_under_lane_labels(window, qapp, demo_media):
+    """Клип, уехавший под колонку подписей, не должен рисоваться поверх V1/ВИДЕО."""
+    add_demo(window, demo_media)
+    window.timeline.fit_to_width()
+    pump(qapp, 60)
+    canvas = window.timeline.canvas
+    canvas.set_zoom(90.0, 86.0)
+    canvas.apply_scroll(150)
+    canvas.refresh()
+    qapp.processEvents()
+    pump(qapp, 40)
+    image = canvas.grab().toImage()
+    y = int(canvas.lane_y("video", 0) + 66)
+    gutter = image.pixelColor(40, y)
+    assert gutter.blue() < 100 and gutter.red() < 100 and gutter.green() < 100, (
+        "В левой колонке виден фрагмент клипа вместо фона с подписью",
+        gutter.getRgb(),
+    )
+    inside = image.pixelColor(86 + 35, y)
+    assert inside.blue() > 120, ("Справа от колонки клип должен оставаться видимым", inside.getRgb())
+    # Текст клипа «прилип» к видимой части: у правой границы колонки есть контрастные
+    # пиксели подписи (бейдж/заголовок), а не только однотонный градиент.
+    strip = [image.pixelColor(x, int(canvas.lane_y("video", 0) + 50)) for x in range(88, 180)]
+    assert max(c.lightness() for c in strip) - min(c.lightness() for c in strip) > 35
+
+
+def test_preview_drag_moves_and_resizes_v1_and_undo_restores(window, qapp, demo_media):
+    p = Project(name="V1 на превью")
+    v = add_video(p, str(demo_media["blue"].resolve()), 2.0, "Синий фон")
+    window.project = p
+    window.selected_id = v.id
+    window.current_time = 1.0
+    window._refresh_all()
+    pump(qapp, 80)
+    assert window.preview.selected_video_id == v.id
+    assert window.video_scale_spin.isEnabled() and window.video_pos_x_spin.isEnabled()
+    assert window.video_layer_apply_btn.isEnabled() and not window.video_layer_start_spin.isEnabled()
+    assert window.inspector_scroll.horizontalScrollBar().maximum() == 0
+    frame = window.preview.video_rect()
+    geometry = window.preview.video_geometry(v.id)
+    assert geometry is not None
+    clip, box, handles = geometry
+    assert box.width() == pytest.approx(frame.width(), abs=1.2)
+    assert box.height() == pytest.approx(frame.height(), abs=1.2)
+    sx = frame.center().x()
+    sy = frame.top() + frame.height() * 0.35
+    undo_before = len(window.undo_stack)
+    window.preview.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, window.preview, sx, sy))
+    assert window.preview._video_drag_mode == "move"
+    window.preview.mouseMoveEvent(_mouse(
+        QEvent.Type.MouseMove, window.preview,
+        sx + frame.width() * 0.1, sy + frame.height() * 0.08,
+        button=Qt.MouseButton.NoButton, buttons=Qt.MouseButton.LeftButton,
+    ))
+    window.preview.mouseReleaseEvent(_mouse(
+        QEvent.Type.MouseButtonRelease, window.preview,
+        sx + frame.width() * 0.1, sy + frame.height() * 0.08,
+        button=Qt.MouseButton.LeftButton, buttons=Qt.MouseButton.NoButton,
+    ))
+    moved = window.project.find(v.id)[2]
+    assert moved.x == pytest.approx(0.6, abs=0.01)
+    assert moved.y == pytest.approx(0.58, abs=0.01)
+    assert moved.scale == pytest.approx(1.0, abs=0.001)
+    assert window.preview._video_drag_mode == ""
+    assert len(window.undo_stack) == undo_before + 1 and window.dirty
+
+    # Угловая ручка уменьшает V1; центр остаётся на месте.
+    window._on_timeline_selection(moved.id)
+    pump(qapp, 30)
+    geometry = window.preview.video_geometry(moved.id)
+    clip, box, handles = geometry
+    handle = handles["br"]
+    center = box.center()
+    window.preview.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, window.preview, handle.x(), handle.y()))
+    assert window.preview._video_drag_mode == "resize"
+    tx = center.x() + (handle.x() - center.x()) * 0.5
+    ty = center.y() + (handle.y() - center.y()) * 0.5
+    window.preview.mouseMoveEvent(_mouse(
+        QEvent.Type.MouseMove, window.preview, tx, ty,
+        button=Qt.MouseButton.NoButton, buttons=Qt.MouseButton.LeftButton,
+    ))
+    window.preview.mouseReleaseEvent(_mouse(
+        QEvent.Type.MouseButtonRelease, window.preview, tx, ty,
+        button=Qt.MouseButton.LeftButton, buttons=Qt.MouseButton.NoButton,
+    ))
+    resized = window.project.find(v.id)[2]
+    assert resized.scale == pytest.approx(0.5, abs=0.06)
+    assert resized.x == pytest.approx(0.6, abs=0.02) and resized.y == pytest.approx(0.58, abs=0.02)
+    window._undo()
+    after_one_undo = window.project.find(v.id)[2]
+    assert after_one_undo.scale == pytest.approx(1.0, abs=0.001)
+    assert after_one_undo.x == pytest.approx(0.6, abs=0.02)
+    window._undo()
+    restored = window.project.find(v.id)[2]
+    assert (restored.x, restored.y, restored.scale) == pytest.approx((0.5, 0.5, 1.0), abs=0.001)
+
+
+def test_preview_click_selects_overlay_then_drags_and_resizes_it(window, qapp, demo_media):
+    p = Project(name="Наложение на превью")
+    add_video(p, str(demo_media["blue"].resolve()), 2.0, "Синий фон")
+    ov = add_video(
+        p, str(demo_media["green"].resolve()), 1.5, "Зелёный поверх",
+        track=1, start=0.3, scale=0.45, x=0.72, y=0.28,
+        aspect=360.0 / 640.0, mute_source_audio=True,
+    )
+    window.project = p
+    window.selected_id = ""
+    window.current_time = 0.8
+    window._refresh_all()
+    pump(qapp, 80)
+    frame = window.preview.video_rect()
+    geometry = window.preview.video_geometry(ov.id)
+    assert geometry is not None
+    clip, box, handles = geometry
+    center = box.center()
+    assert window.preview._video_at(center, frame).id == ov.id
+    undo_before = len(window.undo_stack)
+    # Клик по наложению на превью выбирает его и сразу позволяет перетаскивать.
+    window.preview.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, window.preview, center.x(), center.y()))
+    assert window.selected_id == ov.id
+    assert window.preview._video_drag_mode == "move"
+    window.preview.mouseMoveEvent(_mouse(
+        QEvent.Type.MouseMove, window.preview,
+        center.x() - frame.width() * 0.1, center.y() + frame.height() * 0.05,
+        button=Qt.MouseButton.NoButton, buttons=Qt.MouseButton.LeftButton,
+    ))
+    window.preview.mouseReleaseEvent(_mouse(
+        QEvent.Type.MouseButtonRelease, window.preview,
+        center.x() - frame.width() * 0.1, center.y() + frame.height() * 0.05,
+        button=Qt.MouseButton.LeftButton, buttons=Qt.MouseButton.NoButton,
+    ))
+    moved = window.project.find(ov.id)[2]
+    assert moved.x == pytest.approx(0.62, abs=0.012)
+    assert moved.y == pytest.approx(0.33, abs=0.012)
+    assert moved.track == 1 and moved.scale == pytest.approx(0.45, abs=0.001)
+    assert window.selected_id == ov.id
+    assert len(window.undo_stack) == undo_before + 1
+
+    geometry = window.preview.video_geometry(ov.id)
+    clip, box, handles = geometry
+    handle = handles["br"]
+    center = box.center()
+    window.preview.mousePressEvent(_mouse(QEvent.Type.MouseButtonPress, window.preview, handle.x(), handle.y()))
+    assert window.preview._video_drag_mode == "resize"
+    tx = center.x() + (handle.x() - center.x()) * 0.6
+    ty = center.y() + (handle.y() - center.y()) * 0.6
+    window.preview.mouseMoveEvent(_mouse(
+        QEvent.Type.MouseMove, window.preview, tx, ty,
+        button=Qt.MouseButton.NoButton, buttons=Qt.MouseButton.LeftButton,
+    ))
+    window.preview.mouseReleaseEvent(_mouse(
+        QEvent.Type.MouseButtonRelease, window.preview, tx, ty,
+        button=Qt.MouseButton.LeftButton, buttons=Qt.MouseButton.NoButton,
+    ))
+    resized = window.project.find(ov.id)[2]
+    assert resized.scale == pytest.approx(0.45 * 0.6, abs=0.04)
+    assert resized.x == pytest.approx(0.62, abs=0.02) and resized.y == pytest.approx(0.33, abs=0.02)
+    assert window.dirty

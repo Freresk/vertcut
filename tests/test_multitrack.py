@@ -214,6 +214,29 @@ def test_export_overlay_pip_position_scale_and_timing(assets, tmp_path):
     assert r3 > 150 and b3 < 100, (r3, g3, b3)
 
 
+def test_export_v1_can_be_resized_and_moved_too(assets, tmp_path):
+    p = Project(name="V1 тоже трансформируется", width=360, height=640, fps=24)
+    v1 = add_video(p, str(assets["base"]), 1.6, "Красная основа")
+    v1.scale = 0.5
+    v1.x = 0.25
+    v1.y = 0.25
+    out = tmp_path / "v1_scaled.mp4"
+    media.export_project(p, out)
+    info = media.probe_media(out)
+    assert (info.width, info.height) == (360, 640)
+
+    def pixel(at: float, x: int, y: int) -> tuple[int, int, int]:
+        img = Image.open(io.BytesIO(media.extract_frame(out, at, 360, 640))).convert("RGB")
+        return img.getpixel((x, y))
+
+    # Внутри уменьшенного V1 (50% в верхнем левом квадранте) — красное видео.
+    r, g, b = pixel(0.9, 90, 160)
+    assert r > 150 and g < 100 and b < 100, (r, g, b)
+    # Снаружи — чёрный холст, а не растянутое на весь кадр видео.
+    r2, g2, b2 = pixel(0.9, 300, 560)
+    assert r2 < 45 and g2 < 45 and b2 < 45, (r2, g2, b2)
+
+
 def test_export_mixes_audio_tracks_in_parallel(assets, tmp_path):
     p = Project(name="Микс дорожек", width=360, height=640, fps=24)
     add_video(p, str(assets["base"]), 1.6, "База без звука")

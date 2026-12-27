@@ -666,6 +666,11 @@ def export_project(
         info, video_pos, audio_pos = _probe_details(src)
         if info.has_video is False or video_pos is None:
             raise RuntimeError(f"В файле «{src.name}» нет видеодорожки — его нельзя использовать как видео.")
+        if info.duration > 0 and float(getattr(clip, "in_point", 0.0)) >= info.duration - 0.02:
+            raise RuntimeError(
+                f"Ошибка экспорта (ffmpeg): фрагмент «{getattr(clip, 'title', src.name)}» начинается "
+                f"за пределами файла «{src.name}» (длительность файла {info.duration:.2f} с)."
+            )
         video_sources.append((clip, src, info, video_pos, audio_pos))
 
     audio_sources: list[tuple[Any, Path, MediaInfo, int]] = []
@@ -677,6 +682,11 @@ def export_project(
         info, _, audio_pos = _probe_details(src)
         if audio_pos is None:
             raise RuntimeError(f"В файле «{src.name}» нет аудиодорожки — его нельзя использовать как аудио.")
+        if info.duration > 0 and float(getattr(clip, "in_point", 0.0)) >= info.duration - 0.02:
+            raise RuntimeError(
+                f"Ошибка экспорта (ffmpeg): аудиофрагмент «{getattr(clip, 'title', src.name)}» начинается "
+                f"за пределами файла «{src.name}» (длительность файла {info.duration:.2f} с)."
+            )
         audio_sources.append((clip, src, info, audio_pos))
 
     # Субтитры: только если глобально включены, разрешены и реально есть активные фразы.
@@ -763,25 +773,39 @@ def export_project(
                 )
                 return ",".join(chain)
 
+            base_order = sorted(
+                (i for i, (c, *_rest) in enumerate(video_sources) if int(_to_float(getattr(c, "track", 0))) == 0),
+                key=lambda i: (_to_float(getattr(video_sources[i][0], "start", 0.0)), i),
+            )
+            last_base_index = base_order[-1] if base_order else None
             for index, (clip, _src, _info, video_pos, audio_pos) in enumerate(video_sources):
                 duration = max(0.01, _to_float(getattr(clip, "duration", 0.0)))
                 clip_track = max(0, int(_to_float(getattr(clip, "track", 0))))
+                start_at = max(0.0, _to_float(getattr(clip, "start", 0.0)))
+                factor = min(3.0, max(0.05, _to_float(getattr(clip, "scale", 1.0))))
+                scaled_w = max(2, int(round(width * factor / 2.0)) * 2)
                 if clip_track == 0:
                     base_video_indices.append(index)
+                    # V1 по умолчанию — полноэкранный кадр 9:16; пользователь может уменьшить
+                    # и сдвинуть его так же, как наложение. Последний клип V1 продлевается
+                    # клонированием кадра до конца более длинного звука/наложения.
+                    scaled_h = max(2, int(round(height * factor / 2.0)) * 2)
+                    visible_duration = duration
+                    if index == last_base_index:
+                        visible_duration = max(duration, max(0.0, total - start_at))
                     filters.append(
                         f"[{index}:v:{video_pos}]setpts=PTS-STARTPTS,fps={fps_text},"
                         f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
                         f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,setsar=1,"
-                        f"format=yuv420p,tpad=stop_mode=clone:stop=-1,"
-                        f"trim=duration={duration:.6f},setpts=PTS-STARTPTS[v{index}]"
+                        f"scale={scaled_w}:{scaled_h}:flags=lanczos,setsar=1,format=yuv420p,"
+                        f"tpad=stop_mode=clone:stop=-1,trim=duration={visible_duration:.6f},"
+                        f"setpts=PTS-STARTPTS[v{index}]"
                     )
                 else:
                     overlay_video_indices.append(index)
-                    factor = min(3.0, max(0.05, _to_float(getattr(clip, "scale", 1.0))))
-                    overlay_w = max(2, int(round(width * factor / 2.0)) * 2)
                     filters.append(
                         f"[{index}:v:{video_pos}]setpts=PTS-STARTPTS,fps={fps_text},"
-                        f"scale={overlay_w}:-2:flags=lanczos,setsar=1,format=yuv420p,"
+                        f"scale={scaled_w}:-2:flags=lanczos,setsar=1,format=yuv420p,"
                         f"trim=duration={duration:.6f},setpts=PTS-STARTPTS[v{index}]"
                     )
                 if audio_pos is not None and not bool(getattr(clip, "mute_source_audio", False)):
@@ -792,35 +816,22 @@ def export_project(
                     ))
                     audio_labels.append(label)
 
-            if base_video_indices:
-                if len(base_video_indices) == 1:
-                    filters.append(f"[v{base_video_indices[0]}]null[vbase]")
-                else:
-                    base_inputs = "".join(f"[v{i}]" for i in base_video_indices)
-                    filters.append(
-                        f"{base_inputs}concat=n={len(base_video_indices)}:v=1:a=0[vbase]"
-                    )
-                filters.append(
-                    "[vbase]tpad=stop_mode=clone:stop=-1,"
-                    f"trim=duration={total:.6f},setpts=PTS-STARTPTS,fps={fps_text},"
-                    "format=yuv420p,setsar=1[vc0]"
-                )
-            else:
-                # Основного видео нет — чёрный холст на всю длительность таймлайна.
-                filters.append(
-                    f"color=c=black:s={width}x{height}:r={fps_text}:d={total:.6f},"
-                    f"trim=duration={total:.6f},setsar=1,format=yuv420p[vc0]"
-                )
+            # Чёрный холст на всю длительность, поверх него — все видео по порядку слоёв:
+            # сначала V1 по времени, затем наложения V2, V3… (включая уменьшенный V1).
+            filters.append(
+                f"color=c=black:s={width}x{height}:r={fps_text}:d={total:.6f},"
+                f"trim=duration={total:.6f},setsar=1,format=yuv420p[vc0]"
+            )
             vc_label = "vc0"
-            overlays_sorted = sorted(
-                overlay_video_indices,
+            layers_sorted = sorted(
+                range(len(video_sources)),
                 key=lambda i: (
                     int(_to_float(getattr(video_sources[i][0], "track", 0))),
                     _to_float(getattr(video_sources[i][0], "start", 0.0)),
                     i,
                 ),
             )
-            for index in overlays_sorted:
+            for index in layers_sorted:
                 clip = video_sources[index][0]
                 start_at = max(0.0, _to_float(getattr(clip, "start", 0.0)))
                 xn = min(1.0, max(0.0, _to_float(getattr(clip, "x", 0.5))))

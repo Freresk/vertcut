@@ -555,10 +555,10 @@ class MainWindow(QMainWindow):
             "Извлечь звук выбранного фрагмента в WAV: добавить в аудиоряд как озвучку или сохранить файлом",
         )
         v.addWidget(self.extract_audio_btn)
-        v.addWidget(_section("Наложение видео (V2+)"))
+        v.addWidget(_section("Размер и положение видео"))
         self.video_layer_hint = _hint(
-            "Для наложенного клипа: начало на таймлайне, размер в % от ширины кадра и центр по X/Y. "
-            "Наложения рисуются поверх V1 в порядке V2 → V3 → …"
+            "Для любого видео: тяните его или угловые ручки прямо на превью. Здесь же можно задать "
+            "начало (для V2+), размер в % от ширины кадра и центр по X/Y."
         )
         v.addWidget(self.video_layer_hint)
         grid = QGridLayout()
@@ -857,6 +857,10 @@ class MainWindow(QMainWindow):
         self.preview.captionEditStarted.connect(self._on_preview_caption_started)
         self.preview.captionMoved.connect(self._on_preview_caption_moved)
         self.preview.captionEditFinished.connect(self._on_preview_caption_finished)
+        self.preview.videoSelected.connect(self._on_preview_video_selected)
+        self.preview.videoEditStarted.connect(self._on_preview_video_edit_started)
+        self.preview.videoTransformChanged.connect(self._on_preview_video_transform_changed)
+        self.preview.videoEditFinished.connect(self._on_preview_video_edit_finished)
 
         self.global_cc_check.toggled.connect(self._on_global_cc_toggled)
         self.style_btn.clicked.connect(self._edit_subtitle_style)
@@ -1045,8 +1049,10 @@ class MainWindow(QMainWindow):
                 self.audio_cc_check.blockSignals(True)
                 self.audio_cc_check.setChecked(False)
                 self.audio_cc_check.blockSignals(False)
+                self.preview.set_selected_clip("")
                 return
             track, index, clip = found
+            self.preview.set_selected_clip(clip.id if track == "video" else "")
             if track == "video":
                 self.inspector_stack.setCurrentIndex(1)
                 prefix = f"V{clip.track + 1} · наложение\n" if clip.track > 0 else ""
@@ -1080,22 +1086,23 @@ class MainWindow(QMainWindow):
                 self.video_pos_x_spin.blockSignals(False)
                 self.video_pos_y_spin.blockSignals(False)
                 is_overlay = clip.track > 0
-                for widget in (
-                    self.video_layer_start_spin, self.video_scale_spin,
-                    self.video_pos_x_spin, self.video_pos_y_spin,
-                ):
-                    widget.setEnabled(is_overlay)
-                self.video_layer_apply_btn.setEnabled(is_overlay)
+                self.video_layer_start_spin.setEnabled(is_overlay)
+                self.video_scale_spin.setEnabled(True)
+                self.video_pos_x_spin.setEnabled(True)
+                self.video_pos_y_spin.setEnabled(True)
+                self.video_layer_apply_btn.setEnabled(True)
+                self.video_layer_apply_btn.setText("Применить наложение" if is_overlay else "Применить размер и положение")
                 if is_overlay:
                     self.video_layer_hint.setText(
                         f"Наложение V{clip.track + 1} поверх V1. Начало {fmt_time(clip.start)}, "
                         f"размер {clip.scale * 100:.0f} %, центр ({clip.x * 100:.0f} %, {clip.y * 100:.0f} %). "
-                        "После изменения нажмите «Применить наложение»."
+                        "Размер и положение можно менять прямо на превью: тяните видео или его углы."
                     )
                 else:
                     self.video_layer_hint.setText(
-                        "Основное видео V1 всегда занимает весь кадр 9:16. Чтобы наложить другое видео поверх, "
-                        "нажмите «Наложить видео поверх» слева; размер и центр настраиваются здесь для V2+."
+                        f"Основное видео V1: размер {clip.scale * 100:.0f} %, центр ({clip.x * 100:.0f} %, {clip.y * 100:.0f} %). "
+                        "Тяните видео или углы прямо на превью, либо задайте размер и центр здесь. "
+                        "Начало V1 задаётся порядком клипов; для наложений нажмите «Наложить видео поверх»."
                     )
             else:
                 self.inspector_stack.setCurrentIndex(2)
@@ -1349,6 +1356,7 @@ class MainWindow(QMainWindow):
             self._request_still_frame()
         self._playing = True
         self.play_btn.set_playing(True)
+        self.preview.set_playing(True)
         fp = self._current_proxy_fp()
         if (
             self._proxy_loaded_fp == fp and self._proxy_ready_fp == fp
@@ -1381,6 +1389,7 @@ class MainWindow(QMainWindow):
             self._playing = False
             self._play_timer.stop()
             self.play_btn.set_playing(False)
+            self.preview.set_playing(False)
             self.statusBar().showMessage("Не удалось запустить воспроизведение превью.", 4000)
 
     def _pause_playback(self) -> None:
@@ -1389,6 +1398,7 @@ class MainWindow(QMainWindow):
         self._playing = False
         self._play_timer.stop()
         self.play_btn.set_playing(False)
+        self.preview.set_playing(False)
         player = self._preview_player
         fp = self._current_proxy_fp()
         if player is not None:
@@ -1416,6 +1426,7 @@ class MainWindow(QMainWindow):
         self._playing = False
         self._play_timer.stop()
         self.play_btn.set_playing(False)
+        self.preview.set_playing(False)
         self.current_time = self.project.duration
         self.timeline.canvas.set_playhead(self.current_time)
         self.preview.set_time(self.current_time)
@@ -1510,6 +1521,7 @@ class MainWindow(QMainWindow):
                 self._playing = False
                 self.play_btn.set_playing(False)
                 self._play_timer.stop()
+                self.preview.set_playing(False)
             self.statusBar().showMessage(f"Не удалось создать папку превью: {exc}", 5000)
             return
         path = directory / f"proxy_{gen:04d}.mp4"
@@ -1605,6 +1617,7 @@ class MainWindow(QMainWindow):
             self._playing = False
             self._play_timer.stop()
             self.play_btn.set_playing(False)
+            self.preview.set_playing(False)
         self.statusBar().showMessage(
             f"Не удалось подготовить плавное превью: {str(error)[:180]}. Показаны отдельные кадры.",
             7000,
@@ -1619,6 +1632,7 @@ class MainWindow(QMainWindow):
                 self._playing = False
                 self._play_timer.stop()
                 self.play_btn.set_playing(False)
+                self.preview.set_playing(False)
             return
         self._proxy_loading_fp = fp
         self._proxy_loaded_fp = ""
@@ -1634,6 +1648,7 @@ class MainWindow(QMainWindow):
                 self._playing = False
                 self._play_timer.stop()
                 self.play_btn.set_playing(False)
+                self.preview.set_playing(False)
             self.statusBar().showMessage(f"Не удалось открыть превью: {str(exc)[:180]}", 6000)
 
     def _on_proxy_media_status(self, status) -> None:
@@ -1689,6 +1704,7 @@ class MainWindow(QMainWindow):
             self._playing = False
             self._play_timer.stop()
             self.play_btn.set_playing(False)
+            self.preview.set_playing(False)
         self.statusBar().showMessage(
             f"Превью недоступно: {self._proxy_failed_message[:180]}", 6000,
         )
@@ -1836,6 +1852,42 @@ class MainWindow(QMainWindow):
             self._push_undo(snapshot)
             self.dirty = True
         self._refresh_all()
+
+    # ---------- прямое управление видео на превью ----------
+    def _on_preview_video_selected(self, clip_id: str) -> None:
+        if clip_id and self.project.find(clip_id):
+            self._on_timeline_selection(clip_id)
+
+    def _on_preview_video_edit_started(self) -> None:
+        self._pause_playback()
+        if self._pending_snapshot is None:
+            self._pending_snapshot = self.project.snapshot()
+
+    def _on_preview_video_transform_changed(self, clip_id: str) -> None:
+        found = self.project.find(clip_id)
+        if not found or found[0] != "video":
+            return
+        clip: VideoClip = found[2]
+        self.dirty = True
+        self._update_window_title()
+        self._sync_inspector()
+        self._update_action_states()
+        self.statusBar().showMessage(
+            f"V{clip.track + 1}: размер {clip.scale * 100:.0f} % · центр X {clip.x * 100:.0f} % · "
+            f"Y {clip.y * 100:.0f} %. Отпустите мышь, чтобы применить.", 1200,
+        )
+
+    def _on_preview_video_edit_finished(self) -> None:
+        snapshot, self._pending_snapshot = self._pending_snapshot, None
+        changed = snapshot is not None and snapshot != self.project.snapshot()
+        if changed:
+            self._push_undo(snapshot)
+            self.dirty = True
+        self._refresh_all()
+        if changed:
+            self.statusBar().showMessage(
+                "Размер и положение видео изменены. Ctrl+Z отменит действие.", 4500,
+            )
 
     # ================================================================
     # Проект: имя, новый, открыть, сохранить, закрыть
@@ -2090,7 +2142,8 @@ class MainWindow(QMainWindow):
                 if not getattr(info, "has_video", False):
                     errors.append(f"{Path(path).name}: нет видеодорожки")
                     continue
-                clip = add_video(self.project, path, info.duration, Path(path).stem)
+                aspect = (float(info.width) / float(info.height)) if info.width and info.height else 0.0
+                clip = add_video(self.project, path, info.duration, Path(path).stem, aspect=aspect)
                 added.append(clip)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{Path(path).name}: {exc}")
@@ -2147,6 +2200,7 @@ class MainWindow(QMainWindow):
                 clip = add_video(
                     self.project, path, info.duration, Path(path).stem,
                     track=track, start=0.0, scale=0.45, x=0.72, y=0.28,
+                    aspect=(float(info.width) / float(info.height)) if info.width and info.height else 0.0,
                     mute_source_audio=True,
                 )
                 # Наложение не выходит за пределы основного видеоряда V1.
@@ -2434,17 +2488,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Границы фрагмента применены", 3500)
 
     def _apply_video_layer(self) -> None:
-        """Применить старт, размер и положение наложенного видео (V2+)."""
+        """Применить старт (для V2+), размер и положение к любому видео, включая V1."""
         found = self._selected_clip()
         if not found or found[0] != "video":
             return
         clip: VideoClip = found[2]
-        if clip.track == 0:
-            self.statusBar().showMessage(
-                "Основное видео V1 занимает весь кадр. Наложение настраивается у клипов V2+.", 4500,
-            )
-            return
-        new_start = max(0.0, float(self.video_layer_start_spin.value()))
+        is_overlay = clip.track > 0
+        new_start = max(0.0, float(self.video_layer_start_spin.value())) if is_overlay else clip.start
         scale = float(self.video_scale_spin.value()) / 100.0
         x = float(self.video_pos_x_spin.value()) / 100.0
         y = float(self.video_pos_y_spin.value()) / 100.0
@@ -2454,11 +2504,12 @@ class MainWindow(QMainWindow):
             and abs(x - clip.x) < 0.0005
             and abs(y - clip.y) < 0.0005
         ):
-            self.statusBar().showMessage("Положение наложения не изменилось", 2500)
+            self.statusBar().showMessage("Размер и положение видео не изменились", 2500)
             return
         snapshot = self.project.snapshot()
         self._pause_playback()
-        clip.start = new_start
+        if is_overlay:
+            clip.start = new_start
         clip.scale = min(2.0, max(0.1, scale))
         clip.x = min(1.0, max(0.0, x))
         clip.y = min(1.0, max(0.0, y))
@@ -2468,8 +2519,8 @@ class MainWindow(QMainWindow):
         self.current_time = max(0.0, min(self.current_time, self.project.duration))
         self._refresh_all()
         self.statusBar().showMessage(
-            f"Наложение V{clip.track + 1}: начало {clip.start:.2f} с, размер {clip.scale * 100:.0f} %, "
-            f"центр ({clip.x * 100:.0f} %, {clip.y * 100:.0f} %)", 5000,
+            f"Видео V{clip.track + 1}: начало {clip.start:.2f} с, размер {clip.scale * 100:.0f} %, "
+            f"центр ({clip.x * 100:.0f} %, {clip.y * 100:.0f} %). Ctrl+Z отменит.", 5000,
         )
 
     def _apply_audio_start(self) -> None:

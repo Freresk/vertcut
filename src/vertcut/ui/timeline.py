@@ -533,7 +533,12 @@ class TimelineCanvas(QWidget):
             painter.drawText(QRectF(tx, ty, tw, 24), Qt.AlignmentFlag.AlignCenter, self._last_trim_tip)
 
         painter.restore()
-        # Подписи дорожек рисуются вне обрезки по левому гуттеру.
+        # Левая колонка непрозрачно закрывает клипы, уехавшие под неё при прокрутке,
+        # и только затем поверх фона рисуются подписи дорожек.
+        painter.fillRect(
+            QRectF(0, TOP_PAD, GUTTER - 2, self.height() - TOP_PAD),
+            QColor(PANEL_ALT),
+        )
         self._draw_lane_labels(painter)
 
     def _draw_ruler(self, painter: QPainter, left: float, right: float) -> None:
@@ -697,7 +702,10 @@ class TimelineCanvas(QWidget):
         # Верхняя светлая кромка.
         painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 1.4), QColor(255, 255, 255, 28))
         # Контент: заголовок, длительность, волна / бейдж CC.
-        text_left = rect.left() + 11
+        # Если клип прокручен влево под колонку дорожек, текст «прилипает» к её
+        # правой границе и остаётся читаемым в видимой части клипа.
+        content_left = max(rect.left(), GUTTER)
+        text_left = content_left + 11
         text_right = rect.right() - 11
         top_pill_h = 19.0
         pad_x = 11.0
@@ -710,7 +718,7 @@ class TimelineCanvas(QWidget):
             painter.setFont(badge_font)
             fm = QFontMetricsF(badge_font)
             bw = fm.horizontalAdvance(badge_text) + 13
-            pill_rect = QRectF(rect.left() + 9, rect.top() + 8, bw, 17)
+            pill_rect = QRectF(max(rect.left() + 9, GUTTER + 9), rect.top() + 8, bw, 17)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(5, 8, 16, 82))
             painter.drawRoundedRect(pill_rect, 5, 5)
@@ -737,12 +745,12 @@ class TimelineCanvas(QWidget):
             painter.setFont(title_font)
             tfm = QFontMetricsF(title_font)
             title = clip.title or "Без названия"
-            avail_w = max(10.0, rect.width() - 18)
+            avail_w = max(10.0, rect.right() - 9.0 - (content_left + 9.0))
             if not is_video:
-                avail_w = max(10.0, cc_right - (rect.left() + 11) - 4)
+                avail_w = max(10.0, cc_right - (content_left + 9.0) - 4)
             elided = tfm.elidedText(title, Qt.TextElideMode.ElideRight, avail_w)
             painter.setPen(QColor(255, 255, 255, 245))
-            painter.drawText(QRectF(rect.left() + 9, rect.top() + top_pill_h + 1, max(10.0, avail_w + 2), 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+            painter.drawText(QRectF(content_left + 9, rect.top() + top_pill_h + 1, max(10.0, avail_w + 2), 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
 
             # Длительность.
             if rect.width() > 110:
@@ -751,15 +759,15 @@ class TimelineCanvas(QWidget):
                 dur_font.setWeight(QFont.Weight.DemiBold)
                 painter.setFont(dur_font)
                 painter.setPen(QColor(255, 255, 255, 170))
-                painter.drawText(QRectF(rect.left() + 9, rect.bottom() - 21, rect.width() - 18, 15), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, dur_text)
+                painter.drawText(QRectF(content_left + 9, rect.bottom() - 21, max(10.0, rect.right() - 9.0 - (content_left + 9.0)), 15), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, dur_text)
                 if isinstance(clip, AudioClip) and clip.captions:
                     count = sum(1 for c in clip.captions if c.end > clip.in_point and c.start < clip.out_point)
                     sub = f"{count} фраз"
-                    painter.drawText(QRectF(rect.left() + 9, rect.bottom() - 21, rect.width() - 18, 15), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, sub)
+                    painter.drawText(QRectF(content_left + 9, rect.bottom() - 21, max(10.0, rect.right() - 9.0 - (content_left + 9.0)), 15), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, sub)
                 elif isinstance(clip, VideoClip) and rect.width() > 170:
                     src = f"исходник {fmt_time(clip.source_duration)}"
                     painter.setPen(QColor(255, 255, 255, 105))
-                    painter.drawText(QRectF(rect.left() + 9, rect.bottom() - 21, rect.width() - 18, 15), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, src)
+                    painter.drawText(QRectF(content_left + 9, rect.bottom() - 21, max(10.0, rect.right() - 9.0 - (content_left + 9.0)), 15), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, src)
 
         # Волна для аудио.
         if isinstance(clip, AudioClip) and rect.width() > 24:

@@ -301,7 +301,7 @@ def test_save_load_roundtrip(tmp_path: Path):
     assert p.path == str(saved)
     raw = json.loads(saved.read_text(encoding="utf-8"))
     assert raw["format"] == "vertcut-project"
-    assert raw["version"] == 2
+    assert raw["version"] == 3
     loaded = load_project(saved)
     assert loaded.name == p.name
     assert loaded.subtitles_enabled is False
